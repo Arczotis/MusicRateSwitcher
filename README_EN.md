@@ -52,10 +52,15 @@ MusicRateSwitcher lives in the menu bar, **reads the real source format of the t
 
 Click the menu bar icon to open the control panel:
 
-- **Now playing card** — sample rate, bit depth, codec, and channels, plus the source → output signal path and match status (matched / same-family fallback / failed).
+- **Now playing card** — source sample rate, bit depth, codec, and channels. The source → output chain shows the source rate alongside the output device's actual sample rate and physical bit depth, plus match status (matched / fallback / bit depth not applied / failed).
 - **Players** — live status of all four sources. Toggle each one on or off, click a row to open the app; the audible player shows animated level bars.
 - **Output device** — switch the target device and see every rate it supports, with the current one highlighted.
-- **Preferences** — menu bar style and launch at login. The footer has re-detect (⌘R), Audio MIDI Setup, diagnostics, about, and quit (⌘Q). Right-click the menu bar icon for a quick menu.
+- **Preferences** — output bit-depth mode, menu bar style, and launch at login. The footer has re-detect (⌘R), Audio MIDI Setup, diagnostics, about, and quit (⌘Q). Right-click the menu bar icon for a quick menu.
+
+**Output bit-depth mode**: choose **Follow Music** or a **fixed depth** (16 / 24 / 32-bit, plus any other 8…64-bit depths reported by the selected device).
+- **Follow Music** (default): sets the output stream's physical bit depth when the source reports one; leaves the device's current bit depth alone when the source depth is unknown (e.g. some lossy codecs).
+- **Fixed**: keeps the chosen physical bit depth across track changes and only follows sample rate. Applied immediately on selection (even while idle) and re-applied at app launch.
+- Writes only formats from `kAudioStreamPropertyAvailablePhysicalFormats`, preferring the stream's current format family, mixable/non-mixable flag, channel count, and LPCM flags. If the device can't do the requested bit depth, the badge shows **位深未生效** with details on hover, leaves the device's physical bit depth untouched, and still matches sample rate. The Detailed menu bar style shows the source bit depth; check the panel's signal chain or hover tooltip for the device's actual output bit depth.
 
 ### Menu bar styles
 
@@ -96,7 +101,7 @@ Pick **Icon** (waveform only), **Compact** (rate knocked out of a filled capsule
 |---|---|---|
 | **Apple Music** | Follows lossless decoder / playback pipeline events in unified logging | Exact ALAC rate and bit depth; lossy AAC never triggers a switch |
 | **NetEase Cloud Music** | Finds the cache file the process is reading, decodes and parses its header | FLAC, MP3, AAC/ADTS, ALAC/AAC MP4, WAVE, AIFF |
-| **QQ Music** | Locates the current track via the cache index; parses standard headers, uses track metadata for encrypted caches | Exact for Hi-Res tracks; regular encrypted tracks fall back to 44.1 kHz / 16-bit |
+| **QQ Music** | Prefers files open in the player process (falling back to cache index); parses standard headers, uses track metadata or cache tier prefix for encrypted files | Exact for standard files and API metadata; AIM Master tier maps to 192 kHz / 24-bit, other unknown encrypted tracks fall back to 44.1 kHz / 16-bit |
 | **Soda Music** | Identifies the current cache batch and parses the CENC MP4 `enca` sample entry | Actual rate, bit depth, and channels |
 
 ## How it works
@@ -112,7 +117,7 @@ flowchart LR
     G --> H["DAC / headphones / speakers"]
 ```
 
-**Fallback policy**: match exactly when the device supports the source rate; otherwise use the highest rate in the same family that doesn't exceed the source.
+**Fallback policy**: match exactly when the device supports the source rate; otherwise use the highest rate in the same family that doesn't exceed the source. The app sets the nominal sample rate first, then updates each output stream's physical format (`kAudioStreamPropertyPhysicalFormat`) if a different bit depth is needed.
 
 - 44.1 kHz family: 44.1 / 88.2 / 176.4 / 352.8 kHz
 - 48 kHz family: 48 / 96 / 192 / 384 kHz
@@ -143,7 +148,9 @@ The app finds the `.uc!` file the NetEase process has open, reads only its heade
 
 ### QQ Music
 
-Reads the `iRRCache` index read-only and uses the most recent access to locate the current `iMusic` file. Standard formats are parsed directly; for encrypted caches such as `.mgg` and `.mflac`, the track ID is looked up in QQ Music's public track API for `hires_sample` and `hires_bitdepth`.
+First enumerates audio files currently open by QQ Music processes via `proc_pidinfo` / `proc_pidfdinfo` (paths and offsets only), picking the active track by offset movement, current URL, and offset position. Falls back to the `type=2` `iRRCache` index when needed and skips `/accompRadio/` accompaniment/radio cache entries.
+
+Standard formats are parsed from file headers. For encrypted caches such as `.mgg` and `.mflac`, the track ID is looked up in QQ Music's public API for `hires_sample` and `hires_bitdepth`. When metadata isn't available, the 4-character `duty` tier prefix is used: `AIM` Master maps to `192 kHz / 24-bit`; others fall back to `44.1 kHz / 16-bit`. Length and character constraints exclude 32-char md5 accompaniment files and numeric `iMusic` filenames.
 
 ### Soda Music
 
@@ -161,10 +168,11 @@ On macOS 14.2 and later the public Core Audio Process Object API reports which p
 - The new format is only known after the track changes; reconfiguring the device causes a brief pause when the rate changes.
 - Apple Music support targets lossless / Hi-Res lossless ALAC; lossy AAC doesn't trigger a switch.
 - Player updates can change log or cache formats and require adapter updates.
-- Regular QQ Music encrypted caches don't expose the real sample rate, so they fall back to 44.1 kHz; Hi-Res tracks use the exact values from the API.
+- When QQ Music encrypted caches don't expose the real sample rate via the public API, everything except the `AIM` Master tier (mapped to `192 kHz / 24-bit`) falls back to `44.1 kHz / 16-bit`; Hi-Res tracks use the exact values from the API.
 - NetEase's proprietary `.ncm` downloads aren't parsed; standard local audio is.
 - Bluetooth and AirPlay may still encode or resample further down the chain.
-- Rate matching isn't a bit-perfect guarantee; player effects, system volume, and other DSP can still process audio.
+- Physical bit-depth writes depend on what the driver exposes via `kAudioStreamPropertyPhysicalFormat`; some Bluetooth, virtual, or aggregate devices only expose one bit depth or refuse writes and will report a bit-depth mismatch.
+- Rate and bit-depth matching isn't a bit-perfect guarantee; player effects, system volume, and other DSP can still process audio.
 
 </details>
 
@@ -177,6 +185,10 @@ Requires macOS 13 or later and Xcode or the Apple Command Line Tools.
 ./scripts/build-app.sh        # builds .build/app/MusicRateSwitcher.app
 ./scripts/package-release.sh  # builds the DMG / ZIP and SHA-256 files
 ./scripts/create-signing-cert.sh  # (once) creates the fixed self-signed signing identity
+
+# Optional on-hardware bit-depth test: verifies unsupported depths fail cleanly, then toggles
+# and restores the original bit depth and sample rate when the device isn't playing audio.
+swift run RateSwitcherSelfTest --test-bit-depth <optional-device-UID>
 ```
 
 `build-app.sh` signs with the `MusicRateSwitcher Self-Signed` identity from your keychain when it exists (create it with `./scripts/create-signing-cert.sh`), which keeps the code-signing identity stable across builds so macOS privacy grants survive updates; otherwise it falls back to ad-hoc signing. Back the certificate up — signing with a different one invalidates users' grants again. Developer ID signing plus notarization remains the best option for public distribution.

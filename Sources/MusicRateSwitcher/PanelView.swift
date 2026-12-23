@@ -56,7 +56,7 @@ private struct HeaderView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text("MusicRateSwitcher")
                     .font(.system(size: 13.5, weight: .semibold))
-                Text(model.autoSwitch ? "自动匹配输出采样率" : "自动匹配已暂停")
+                Text(subtitle)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
@@ -66,8 +66,16 @@ private struct HeaderView: View {
                 set: { model.actions?.setAutomatic($0) }
             ))
             .toggleStyle(BrandSwitchStyle(large: true))
-            .help("自动匹配采样率")
+            .help("自动匹配采样率与位深")
         }
+    }
+
+    private var subtitle: String {
+        guard model.autoSwitch else { return "自动匹配已暂停" }
+        if let fixed = model.bitDepthMode.fixedBitDepth {
+            return "位深固定 \(fixed)-bit · 采样率跟随音乐"
+        }
+        return "自动匹配采样率与位深"
     }
 }
 
@@ -135,7 +143,12 @@ private struct NowPlayingCard: View {
                         .font(.system(size: 12, weight: .semibold))
                 }
                 Spacer(minLength: 6)
-                SyncBadge(sync: model.sync, automatic: model.autoSwitch, hasSource: detection != nil)
+                SyncBadge(
+                    sync: model.sync,
+                    automatic: model.autoSwitch,
+                    hasSource: detection != nil,
+                    fixedBitDepth: model.bitDepthMode.fixedBitDepth
+                )
             }
             .foregroundStyle(Color.white.opacity(0.92))
 
@@ -241,6 +254,9 @@ private struct SyncBadge: View {
     let sync: SyncState
     let automatic: Bool
     let hasSource: Bool
+    let fixedBitDepth: Int?
+
+    private var hasTarget: Bool { hasSource || fixedBitDepth != nil }
 
     var body: some View {
         HStack(spacing: 4) {
@@ -261,42 +277,45 @@ private struct SyncBadge: View {
 
     private var title: String {
         if !automatic { return "手动模式" }
-        guard hasSource else { return "待机" }
+        guard hasTarget else { return "待机" }
         switch sync {
         case .idle: return "待机"
         case .switching: return "正在切换"
-        case .matched: return "已匹配"
+        case .matched:
+            if !hasSource, let fixedBitDepth { return "固定 \(fixedBitDepth)-bit" }
+            return "已匹配"
         case .fallback(_, let applied): return "回退 \(SourceAudioFormat.formatRate(applied))"
+        case .bitDepthMismatch: return "位深未生效"
         case .failed: return "切换失败"
         }
     }
 
     private var symbol: String {
         if !automatic { return "hand.raised.fill" }
-        guard hasSource else { return "moon.zzz.fill" }
+        guard hasTarget else { return "moon.zzz.fill" }
         switch sync {
         case .idle, .switching: return "moon.zzz.fill"
         case .matched: return "checkmark"
         case .fallback: return "arrow.down.right"
-        case .failed: return "exclamationmark.triangle.fill"
+        case .bitDepthMismatch, .failed: return "exclamationmark.triangle.fill"
         }
     }
 
     private var color: Color {
         if !automatic { return Color.white.opacity(0.7) }
-        guard hasSource else { return Color.white.opacity(0.7) }
+        guard hasTarget else { return Color.white.opacity(0.7) }
         switch sync {
         case .idle: return Color.white.opacity(0.7)
         case .switching: return Palette.cyan
         case .matched: return Palette.success
-        case .fallback: return Palette.warning
+        case .fallback, .bitDepthMismatch: return Palette.warning
         case .failed: return Palette.danger
         }
     }
 
     private var helpText: String {
         switch sync {
-        case .failed(let message): return message
+        case .failed(let message), .bitDepthMismatch(_, let message): return message
         case .fallback(let requested, let applied):
             return "设备不支持 \(SourceAudioFormat.formatRate(requested))，已使用同家族的 \(SourceAudioFormat.formatRate(applied))"
         default: return ""
@@ -320,12 +339,18 @@ private struct SignalPath: View {
             Node(
                 symbol: deviceSymbol(model.selectedDevice?.name ?? ""),
                 title: model.selectedDevice?.name ?? "无输出设备",
-                value: model.selectedDevice.map { SourceAudioFormat.formatRate($0.sampleRate) } ?? "—"
+                value: outputValue
             )
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Color.white.opacity(0.07)))
+    }
+
+    private var outputValue: String {
+        guard let device = model.selectedDevice else { return "—" }
+        let rate = SourceAudioFormat.formatRate(device.sampleRate)
+        return device.bitDepth.map { "\(rate) · \($0)-bit" } ?? rate
     }
 
     private var isMatched: Bool {
@@ -740,6 +765,10 @@ private struct PreferencesSection: View {
         VStack(alignment: .leading, spacing: 6) {
             SectionTitle(title: "偏好设置", trailing: nil)
             VStack(spacing: 0) {
+                PreferenceRow(symbol: "waveform", title: "输出位深") {
+                    BitDepthMenu(model: model)
+                }
+                Divider().padding(.leading, 36)
                 PreferenceRow(symbol: "menubar.rectangle", title: "菜单栏样式") {
                     SegmentedChoice(
                         options: MenuBarStyle.allCases,
@@ -760,6 +789,68 @@ private struct PreferencesSection: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 2)
             .background(SectionBackground())
+        }
+    }
+}
+
+private struct BitDepthMenu: View {
+    @ObservedObject var model: PanelModel
+
+    var body: some View {
+        Menu {
+            ForEach(options, id: \.self) { option in
+                Button {
+                    model.actions?.setBitDepthMode(option)
+                } label: {
+                    checkLabel(menuTitle(for: option), checked: option == model.bitDepthMode)
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text(model.bitDepthMode.description)
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 8, weight: .bold))
+            }
+            .font(.system(size: 11, weight: .medium))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Capsule().fill(Color.primary.opacity(0.07)))
+        .help("跟随音乐：按源位深设置输出物理位深（源位深未知时保持不变）；固定后换歌不再改变输出位深")
+    }
+
+    private var options: [BitDepthMode] {
+        var depths = Set([16, 24, 32])
+        if let supported = model.selectedDevice?.supportedBitDepths {
+            depths.formUnion(supported.filter { BitDepthMode.fixedDepthRange.contains($0) })
+        }
+        if let fixed = model.bitDepthMode.fixedBitDepth { depths.insert(fixed) }
+        return [.follow] + depths.sorted().map { BitDepthMode.fixed($0) }
+    }
+
+    private func menuTitle(for mode: BitDepthMode) -> String {
+        switch mode {
+        case .follow:
+            return "跟随音乐"
+        case .fixed(let depth):
+            let base = "固定 \(depth)-bit"
+            if let supported = model.selectedDevice?.supportedBitDepths,
+               !supported.isEmpty,
+               !supported.contains(depth) {
+                return "\(base)（当前设备不支持）"
+            }
+            return base
+        }
+    }
+
+    @ViewBuilder
+    private func checkLabel(_ title: String, checked: Bool) -> some View {
+        if checked {
+            Label(title, systemImage: "checkmark")
+        } else {
+            Text(title)
         }
     }
 }

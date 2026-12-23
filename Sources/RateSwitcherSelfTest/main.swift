@@ -1,3 +1,4 @@
+import CoreAudio
 import Foundation
 import RateSwitcherCore
 
@@ -44,6 +45,46 @@ func be16(_ value: UInt16) -> [UInt8] {
 
 func be32(_ value: UInt32) -> [UInt8] {
     [UInt8(value >> 24), UInt8((value >> 16) & 0xff), UInt8((value >> 8) & 0xff), UInt8(value & 0xff)]
+}
+
+func pcmOption(rate: Double, bit: Int, channels: Int = 2, flags: UInt32 = 0x0c) -> PhysicalFormatOption {
+    PhysicalFormatOption(
+        minimumSampleRate: rate,
+        maximumSampleRate: rate,
+        bitDepth: bit,
+        channels: channels,
+        formatID: 0x6c70_636d, // 'lpcm'
+        formatFlags: flags
+    )
+}
+
+func isDeviceRunning(_ id: AudioObjectID) -> Bool {
+    var address = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyDeviceIsRunning,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var running: UInt32 = 0
+    var size = UInt32(MemoryLayout<UInt32>.size)
+    guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &running) == noErr else { return true }
+    return running != 0
+}
+
+func performFormatSwitch(
+    _ audio: CoreAudioController,
+    sourceRate: Double,
+    targetBitDepth: Int?,
+    deviceUID: String
+) -> OutputFormatSwitchResult? {
+    var result: OutputFormatSwitchResult?
+    audio.switchFormat(sourceRate: sourceRate, targetBitDepth: targetBitDepth, deviceUID: deviceUID) {
+        result = $0
+    }
+    let deadline = Date().addingTimeInterval(6)
+    while result == nil, Date() < deadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+    }
+    return result
 }
 
 do {
@@ -104,7 +145,80 @@ do {
         for device in audio.outputDevices() {
             let marker = device.isDefault ? "*" : " "
             let rates = device.supportedRates.map(SourceAudioFormat.formatRate).joined(separator: ", ")
-            print("\(marker) \(device.name) [\(device.uid)] current=\(SourceAudioFormat.formatRate(device.sampleRate)) supported=\(rates)")
+            let bits = device.supportedBitDepths.map { "\($0)-bit" }.joined(separator: ", ")
+            print("\(marker) \(device.name) [\(device.uid)] current=\(SourceAudioFormat.formatRate(device.sampleRate)) bit=\(device.bitDepth.map { "\($0)-bit" } ?? "?") supported=\(rates) supportedBits=\(bits)")
+        }
+    }
+
+    if CommandLine.arguments.contains("--test-bit-depth") {
+        let optionIndex = CommandLine.arguments.firstIndex(of: "--test-bit-depth")!
+        let hasUID = optionIndex + 1 < CommandLine.arguments.count
+            && !CommandLine.arguments[optionIndex + 1].hasPrefix("--")
+        let requestedUID = hasUID ? CommandLine.arguments[optionIndex + 1] : nil
+        let audio = CoreAudioController()
+        guard let device = audio.selectedDevice(uid: requestedUID) else {
+            throw SelfTestError.failed("找不到测试用输出设备")
+        }
+        let originalRate = device.sampleRate
+        let originalBit = device.bitDepth
+        print("BIT_TEST_DEVICE: \(device.name) [\(device.uid)] rate=\(originalRate) bit=\(originalBit ?? -1) supportedBits=\(device.supportedBitDepths)")
+
+        // Unsupported bit depths must fail preflight without touching the stream's format.
+        if !device.supportedBitDepths.isEmpty,
+           let unsupported = [24, 16, 32].first(where: { !device.supportedBitDepths.contains($0) }) {
+            let result = performFormatSwitch(audio, sourceRate: originalRate, targetBitDepth: unsupported, deviceUID: device.uid)
+            guard case .bitDepthFailed(let after, let rate, let requested, let message) = result else {
+                throw SelfTestError.failed("不支持的 \(unsupported)-bit 未返回 bitDepthFailed：\(String(describing: result))")
+            }
+            try check(requested == unsupported, "位深未生效结果应带回请求的位深")
+            try check(after.bitDepth == originalBit, "位深失败后设备物理位深被改变")
+            try check(abs(rate - originalRate) < 0.5 && abs(after.sampleRate - originalRate) < 0.5, "位深失败影响了原采样率")
+            print("BIT_TEST_UNSUPPORTED_OK: \(message)")
+        }
+
+        // Toggle to another supported bit depth, check idempotence, then restore the original.
+        if !isDeviceRunning(device.id), let originalBit,
+           let alternate = [24, 16, 32].first(where: { $0 != originalBit && device.supportedBitDepths.contains($0) }) {
+            defer { _ = performFormatSwitch(audio, sourceRate: originalRate, targetBitDepth: originalBit, deviceUID: device.uid) }
+            let switched = performFormatSwitch(audio, sourceRate: originalRate, targetBitDepth: alternate, deviceUID: device.uid)
+            switch switched {
+            case .changed(_, let rate, let bit), .unchanged(_, let rate, let bit):
+                try check(bit == alternate, "切换后位深不是请求的 \(alternate)-bit")
+                try check(abs(rate - originalRate) < 0.5, "位深切换改变了采样率")
+            default:
+                throw SelfTestError.failed("切换到 \(alternate)-bit 失败：\(String(describing: switched))")
+            }
+            let refreshed = audio.outputDevices().first(where: { $0.uid == device.uid })
+            try check(refreshed?.bitDepth == alternate, "Core Audio 重新读取后位深未保持为 \(alternate)-bit")
+
+            let repeated = performFormatSwitch(audio, sourceRate: originalRate, targetBitDepth: alternate, deviceUID: device.uid)
+            guard case .unchanged = repeated else {
+                throw SelfTestError.failed("相同固定位深重复应用不应重写物理格式")
+            }
+
+            // Simulate track changes that alter sample rate while keeping bit depth pinned.
+            let pinnedRates = [48_000.0, 96_000.0].filter {
+                abs($0 - originalRate) >= 0.5 && device.supportedRates.contains($0)
+            }
+            for nextRate in pinnedRates {
+                let result = performFormatSwitch(audio, sourceRate: nextRate, targetBitDepth: alternate, deviceUID: device.uid)
+                switch result {
+                case .changed(_, let rate, let bit), .unchanged(_, let rate, let bit):
+                    try check(abs(rate - nextRate) < 0.5, "跨采样率固定位深测试采样率未到达目标")
+                    try check(bit == alternate, "跨采样率切换后固定位深丢失")
+                default:
+                    throw SelfTestError.failed("跨采样率固定位深切换失败：\(String(describing: result))")
+                }
+            }
+            if !pinnedRates.isEmpty { print("BIT_TEST_PINNED_ACROSS_RATES_OK: \(alternate)-bit @ \(pinnedRates.map(Int.init))") }
+
+            _ = performFormatSwitch(audio, sourceRate: originalRate, targetBitDepth: originalBit, deviceUID: device.uid)
+            let restored = audio.outputDevices().first(where: { $0.uid == device.uid })
+            try check(restored?.bitDepth == originalBit, "恢复原始位深失败")
+            try check(abs((restored?.sampleRate ?? 0) - originalRate) < 0.5, "恢复后采样率不一致")
+            print("BIT_TEST_TOGGLE_AND_RESTORE_OK: \(originalBit)-bit → \(alternate)-bit → \(originalBit)-bit")
+        } else {
+            print("BIT_TEST_TOGGLE_SKIPPED: 设备正在输出音频或无可切换的备选位深")
         }
     }
 
@@ -150,6 +264,46 @@ do {
         "QQ 音乐缓存歌曲 ID 解析失败"
     )
 
+    try check(QQMusicPlaybackMonitor.isAudioPath("/tmp/AIM0003riNFb3oHgZC.mflac"), "QQ 音乐加密曲目扩展名识别失败")
+    try check(QQMusicPlaybackMonitor.isAudioPath("/tmp/accompRadio/BBUNAFIAEB/6bc4a9dd.mmp4"), "QQ 音乐 mmp4 扩展名识别失败")
+    try check(!QQMusicPlaybackMonitor.isAudioPath("/tmp/cover.jpg"), "非音频文件不应被识别为音频")
+
+    let duty = "/tmp/duty/"
+    try check(
+        QQMusicPlaybackMonitor.dutyFormatPrefix(for: URL(fileURLWithPath: duty + "AIM0003riNFb3oHgZC.mflac")) == "AIM0",
+        "臻品母带档位前缀解析失败"
+    )
+    try check(
+        QQMusicPlaybackMonitor.dutyFormatPrefix(for: URL(fileURLWithPath: duty + "Q0M1000jxh2s2ePmg3.mflac")) == "Q0M1",
+        "无损档位前缀解析失败"
+    )
+    try check(
+        QQMusicPlaybackMonitor.dutyFormatPrefix(for: URL(fileURLWithPath: duty + "M500000jxh2s2ePmg3.mp3")) == "M500",
+        "MP3 档位前缀解析失败"
+    )
+    try check(
+        QQMusicPlaybackMonitor.dutyFormatPrefix(for: URL(fileURLWithPath: duty + "5664c64e1f0a2b3c4d5e6f708192a3b.mp4")) == nil,
+        "md5 命名的伴奏缓存不应被当作曲目档位"
+    )
+    try check(
+        QQMusicPlaybackMonitor.dutyFormatPrefix(for: URL(fileURLWithPath: "/tmp/102366219-13.mgg")) == nil,
+        "iMusic 缓存文件名不应被当作 duty 档位"
+    )
+
+    let masterFormat = QQMusicPlaybackMonitor.encryptedFormat(
+        at: URL(fileURLWithPath: duty + "AIM0003riNFb3oHgZC.mflac"),
+        extension: "mflac"
+    )
+    try check(masterFormat.sampleRate == 192_000, "臻品母带应报告 192 kHz")
+    try check(masterFormat.bitDepth == 24, "臻品母带应报告 24-bit")
+
+    let losslessFormat = QQMusicPlaybackMonitor.encryptedFormat(
+        at: URL(fileURLWithPath: duty + "Q0M1000jxh2s2ePmg3.mflac"),
+        extension: "mflac"
+    )
+    try check(losslessFormat.sampleRate == 44_100, "无档位信息的加密曲目应回退到 44.1 kHz")
+    try check(losslessFormat.codec == "FLAC (QQ)", "无损曲目编码识别失败")
+
     var wave = Array("RIFF".utf8) + le32(36) + Array("WAVEfmt ".utf8) + le32(16)
     wave += le16(1) + le16(2) + le32(88_200) + le32(0) + le16(0) + le16(24)
     let waveFormat = try EncodedAudioParser.parse(Data(wave))
@@ -164,6 +318,81 @@ do {
         SampleRateMatcher.bestRate(for: 192_000, supported: [44_100, 48_000, 88_200, 96_000]) == 96_000,
         "48 kHz 家族回退失败"
     )
+
+    // MARK: Bit depth mode & physical format matching
+
+    try check(BitDepthMode.follow.storageValue == "follow", "跟随位深持久化字符串错误")
+    try check(BitDepthMode.fixed(24).storageValue == "24", "固定位深持久化字符串错误")
+    for mode in [BitDepthMode.follow, .fixed(16), .fixed(20), .fixed(24), .fixed(32)] {
+        try check(BitDepthMode(storageValue: mode.storageValue) == mode, "位深模式持久化往返失败：\(mode)")
+    }
+    for invalid in ["", "abc", "0", "7", "65", "-24"] {
+        try check(BitDepthMode(storageValue: invalid) == nil, "非法固定位深不应被接受：\(invalid)")
+    }
+    try check(BitDepthMode.follow.targetBitDepth(sourceBitDepth: 24) == 24, "跟随模式应采用源位深")
+    try check(BitDepthMode.follow.targetBitDepth(sourceBitDepth: nil) == nil, "源位深未知时跟随模式不应改位深")
+    try check(BitDepthMode.follow.targetBitDepth(sourceBitDepth: 0) == nil, "无效源位深不应写入设备")
+    try check(BitDepthMode.fixed(24).targetBitDepth(sourceBitDepth: 16) == 24, "固定 24-bit 不应受源 16-bit 影响")
+    try check(BitDepthMode.fixed(32).targetBitDepth(sourceBitDepth: nil) == 32, "固定 32-bit 在源位深未知时仍应生效")
+
+    var dacOptions: [PhysicalFormatOption] = []
+    for rate in [44_100.0, 48_000.0, 88_200.0, 96_000.0, 176_400.0] {
+        for bit in [16, 24, 32] {
+            dacOptions.append(pcmOption(rate: rate, bit: bit, flags: 0x0c)) // mixable signed packed integer
+            dacOptions.append(pcmOption(rate: rate, bit: bit, flags: 0x4c)) // non-mixable integer
+        }
+        dacOptions.append(pcmOption(rate: rate, bit: 32, flags: 0x09)) // float32 packed
+    }
+    try check(PhysicalFormatMatcher.supportedBitDepths(in: dacOptions) == [16, 24, 32], "可用位深列表去重排序失败")
+
+    let current32 = pcmOption(rate: 44_100, bit: 32, flags: 0x0c)
+    let fixed24Index = PhysicalFormatMatcher.bestIndex(
+        in: dacOptions, sampleRate: 48_000, bitDepth: 24, current: current32
+    )
+    try check(fixed24Index != nil, "应找到 48 kHz / 24-bit 物理格式")
+    if let fixed24Index {
+        let chosen = dacOptions[fixed24Index]
+        try check(chosen.bitDepth == 24 && chosen.supports(sampleRate: 48_000), "固定 24-bit 匹配结果错误")
+        try check(chosen.formatFlags == 0x0c, "切位深应优先保持 mixable 格式，而不是跳 non-mixable 或 float")
+    }
+
+    let currentNonMixable = pcmOption(rate: 48_000, bit: 32, flags: 0x4c)
+    if let index = PhysicalFormatMatcher.bestIndex(
+        in: dacOptions, sampleRate: 48_000, bitDepth: 16, current: currentNonMixable
+    ) {
+        try check(dacOptions[index].formatFlags == 0x4c, "当前为 non-mixable 时应优先保持 non-mixable")
+    } else {
+        throw SelfTestError.failed("non-mixable 位深匹配失败")
+    }
+
+    try check(
+        PhysicalFormatMatcher.bestIndex(in: dacOptions, sampleRate: 48_000, bitDepth: 20, current: current32) == nil,
+        "不支持的 20-bit 不应被强行匹配"
+    )
+
+    let speakerOptions = [44_100.0, 48_000.0, 96_000.0].map { pcmOption(rate: $0, bit: 32, flags: 0x09) }
+    try check(
+        PhysicalFormatMatcher.bestIndex(in: speakerOptions, sampleRate: 44_100, bitDepth: 24, current: nil) == nil,
+        "仅支持 32-bit 的设备不应匹配出 24-bit"
+    )
+
+    let channelOptions = [
+        pcmOption(rate: 48_000, bit: 24, channels: 8, flags: 0x0c),
+        pcmOption(rate: 48_000, bit: 24, channels: 2, flags: 0x0c)
+    ]
+    if let index = PhysicalFormatMatcher.bestIndex(
+        in: channelOptions, sampleRate: 48_000, bitDepth: 24, current: current32
+    ) {
+        try check(channelOptions[index].channels == 2, "切位深不应改变音频流声道数")
+    } else {
+        throw SelfTestError.failed("声道数匹配失败")
+    }
+
+    let rangedOption = PhysicalFormatOption(
+        minimumSampleRate: 44_100, maximumSampleRate: 192_000,
+        bitDepth: 24, channels: 2, formatID: 0x6c70_636d, formatFlags: 0x0c
+    )
+    try check(rangedOption.supports(sampleRate: 88_200) && !rangedOption.supports(sampleRate: 384_000), "连续采样率范围判断失败")
 
     let applePlaybackLog = "play> cm>> mediaFormatinfo = '<private>', sdFormatID = alac, sdBitDepth = 24 bit, asbdSampleRate = 192 kHz"
     let applePlayback = AppleMusicLogParser.parse(message: applePlaybackLog)

@@ -12,6 +12,7 @@ enum SnapshotRenderer {
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             NSApp.appearance = NSAppearance(named: appearance)
             render(PanelView(model: demoModel(playing: true)), to: outputDirectory.appendingPathComponent("panel-\(name).png"), appearance: appearance)
+            render(PanelView(model: demoModel(playing: true, fixedBitDepth: 32)), to: outputDirectory.appendingPathComponent("panel-fixed-bit-\(name).png"), appearance: appearance)
             render(PanelView(model: demoModel(playing: false)), to: outputDirectory.appendingPathComponent("panel-idle-\(name).png"), appearance: appearance)
             renderMenuBar(to: outputDirectory.appendingPathComponent("menubar-\(name).png"), dark: name == "dark")
             render(AboutView(firstLaunch: true) {}, to: outputDirectory.appendingPathComponent("about-\(name).png"), appearance: appearance)
@@ -31,20 +32,24 @@ enum SnapshotRenderer {
         render(view, to: directory.appendingPathComponent("showcase.png"), appearance: .darkAqua)
     }
 
-    static func demoModel(playing: Bool) -> PanelModel {
+    static func demoModel(playing: Bool, fixedBitDepth: Int? = nil) -> PanelModel {
         let model = PanelModel()
         let info = NSDictionary(contentsOfFile: "Resources/Info.plist")
         model.version = info?["CFBundleShortVersionString"] as? String ?? "dev"
+        model.bitDepthMode = fixedBitDepth.map { BitDepthMode.fixed($0) } ?? .follow
         let format = SourceAudioFormat(sampleRate: 96_000, bitDepth: 24, channels: 2, codec: "FLAC")
         let dac = AudioOutputDevice(
             id: 1, uid: "dac", name: "MOONDROP Dawn Pro",
             sampleRate: playing ? 96_000 : 44_100,
             supportedRates: [44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000],
+            bitDepth: fixedBitDepth ?? (playing ? 24 : 32),
+            supportedBitDepths: [16, 24, 32],
             isDefault: true
         )
         let speakers = AudioOutputDevice(
             id: 2, uid: "builtin", name: "MacBook Pro 扬声器",
-            sampleRate: 48_000, supportedRates: [44_100, 48_000, 88_200, 96_000], isDefault: false
+            sampleRate: 48_000, supportedRates: [44_100, 48_000, 88_200, 96_000],
+            bitDepth: 32, supportedBitDepths: [32], isDefault: false
         )
         model.devices = [dac, speakers]
         model.selectedDevice = dac

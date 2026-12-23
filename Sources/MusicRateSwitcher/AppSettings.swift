@@ -25,6 +25,7 @@ final class AppSettings {
         static let selectedDeviceUID = "selectedDeviceUID"
         static let showRateInMenuBar = "showRateInMenuBar"
         static let menuBarStyle = "menuBarStyle"
+        static let bitDepthMode = "bitDepthMode"
         static let appleMusicEnabled = "appleMusicEnabled"
         static let neteaseMusicEnabled = "neteaseMusicEnabled"
         static let qqMusicEnabled = "qqMusicEnabled"
@@ -40,6 +41,7 @@ final class AppSettings {
         defaults.register(defaults: [
             Key.autoSwitch: true,
             Key.showRateInMenuBar: true,
+            Key.bitDepthMode: BitDepthMode.follow.storageValue,
             Key.appleMusicEnabled: true,
             Key.neteaseMusicEnabled: true,
             Key.qqMusicEnabled: true,
@@ -75,6 +77,14 @@ final class AppSettings {
             defaults.set(newValue.rawValue, forKey: Key.menuBarStyle)
             showRateInMenuBar = newValue != .icon
         }
+    }
+
+    var bitDepthMode: BitDepthMode {
+        get {
+            defaults.string(forKey: Key.bitDepthMode)
+                .flatMap { BitDepthMode(storageValue: $0) } ?? .follow
+        }
+        set { defaults.set(newValue.storageValue, forKey: Key.bitDepthMode) }
     }
 
     var hasShownWelcome: Bool {

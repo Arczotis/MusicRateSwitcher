@@ -7,6 +7,7 @@ protocol PanelActions: AnyObject {
     func setPlayer(_ player: MusicPlayerID, enabled: Bool)
     func openPlayer(_ player: MusicPlayerID)
     func selectDevice(uid: String?)
+    func setBitDepthMode(_ mode: BitDepthMode)
     func setMenuBarStyle(_ style: MenuBarStyle)
     func setLaunchAtLogin(_ enabled: Bool)
     func refreshNow()
@@ -46,6 +47,7 @@ enum SyncState: Equatable {
     case switching(Double)
     case matched(Double)
     case fallback(requested: Double, applied: Double)
+    case bitDepthMismatch(rate: Double, message: String)
     case failed(String)
 }
 
@@ -59,6 +61,7 @@ final class PanelModel: ObservableObject {
     @Published var selectedDevice: AudioOutputDevice?
     @Published var followsSystemDefault = true
     @Published var autoSwitch = true
+    @Published var bitDepthMode: BitDepthMode = .follow
     @Published var launchAtLogin = false
     @Published var launchAtLoginAvailable = false
     @Published var menuBarStyle: MenuBarStyle = .compact

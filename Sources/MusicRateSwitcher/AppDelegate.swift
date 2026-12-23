@@ -59,7 +59,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
             Diagnostics.shared.info("网易云缓存目录授权已恢复：\(NeteaseCacheAccess.shared.grantedPath ?? "-")")
         }
         for (player, source) in sources where settings.isSourceEnabled(player) { source.start() }
-        Diagnostics.shared.info("MusicRateSwitcher 已启动，自动切换=\(settings.autoSwitch)")
+        Diagnostics.shared.info("MusicRateSwitcher 已启动，自动切换=\(settings.autoSwitch)，位深模式=\(settings.bitDepthMode.description)")
+        if settings.bitDepthMode.fixedBitDepth != nil {
+            applyCurrentFormat(reason: "启动时应用固定位深")
+        }
 
         #if DEBUG
         if ProcessInfo.processInfo.environment["MRS_OPEN_PANEL"] != nil {
@@ -204,12 +207,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
         if model.selectedDevice != selected { model.selectedDevice = selected }
         model.followsSystemDefault = settings.selectedDeviceUID == nil
         model.autoSwitch = settings.autoSwitch
+        model.bitDepthMode = settings.bitDepthMode
         model.launchAtLogin = launchAtLoginEnabled
         model.launchAtLoginAvailable = Bundle.main.bundleURL.pathExtension.lowercased() == "app"
         model.menuBarStyle = settings.menuBarStyle
         let granted = NeteaseCacheAccess.shared.grantedPath
         if model.neteaseGrantedPath != granted { model.neteaseGrantedPath = granted }
-        if activeDetection == nil, !switching { model.sync = .idle }
+        if activeDetection == nil, !switching, settings.bitDepthMode.fixedBitDepth == nil {
+            model.sync = .idle
+        }
         updateStatusButton()
     }
 
@@ -246,7 +252,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
 
     private var outputTitle: String {
         guard let device = selectedDevice else { return "输出：不可用" }
-        return "输出：\(device.name) · \(SourceAudioFormat.formatRate(device.sampleRate))"
+        var parts = ["输出：\(device.name)", SourceAudioFormat.formatRate(device.sampleRate)]
+        if let bitDepth = device.bitDepth { parts.append("\(bitDepth)-bit") }
+        return parts.joined(separator: " · ")
     }
 
     private func updateStatusButton() {
@@ -293,7 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
 
     private func contextMenu() -> NSMenu {
         let menu = NSMenu()
-        let automatic = NSMenuItem(title: "自动匹配采样率", action: #selector(toggleAutomaticFromMenu(_:)), keyEquivalent: "")
+        let automatic = NSMenuItem(title: "自动匹配采样率与位深", action: #selector(toggleAutomaticFromMenu(_:)), keyEquivalent: "")
         automatic.state = settings.autoSwitch ? .on : .off
         menu.addItem(automatic)
         menu.addItem(NSMenuItem(title: "立即重新检测", action: #selector(refreshFromMenu(_:)), keyEquivalent: "r"))
@@ -310,31 +318,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
     @objc private func quitFromMenu(_ sender: Any?) { quit() }
 
     private func applyCurrentFormat(reason: String) {
-        guard settings.autoSwitch, let detection = activeDetection else { return }
+        guard settings.autoSwitch else { return }
+        let mode = settings.bitDepthMode
+        let sourceRate: Double
+        let targetBitDepth: Int?
+        if let detection = activeDetection {
+            sourceRate = detection.format.sampleRate
+            targetBitDepth = mode.targetBitDepth(sourceBitDepth: detection.format.bitDepth)
+        } else if let fixedBitDepth = mode.fixedBitDepth {
+            // Fixed bit depth applies immediately even while no player is producing a format.
+            // Read the live rate so a rate changed in Audio MIDI Setup isn't overwritten from a stale cache.
+            guard let device = audio.selectedDevice(uid: settings.selectedDeviceUID) ?? selectedDevice else { return }
+            sourceRate = device.sampleRate
+            targetBitDepth = fixedBitDepth
+        } else {
+            return
+        }
+
         if switching {
             pendingApply = true
             return
         }
         switching = true
         pendingApply = false
-        let format = detection.format
-        model.sync = .switching(format.sampleRate)
+        model.sync = .switching(sourceRate)
         refreshUI()
-        audio.switchSampleRate(sourceRate: format.sampleRate, deviceUID: settings.selectedDeviceUID) { [weak self] result in
+        audio.switchFormat(
+            sourceRate: sourceRate,
+            targetBitDepth: targetBitDepth,
+            deviceUID: settings.selectedDeviceUID
+        ) { [weak self] result in
             guard let self else { return }
             self.switching = false
+            let appliedRate: Double
+            var bitDepthError: String?
             switch result {
-            case .unchanged(_, let rate):
-                self.model.sync = abs(rate - format.sampleRate) < 0.5
-                    ? .matched(rate)
-                    : .fallback(requested: format.sampleRate, applied: rate)
-            case .changed(_, let requested, let applied):
-                self.model.sync = abs(requested - applied) < 0.5
-                    ? .matched(applied)
-                    : .fallback(requested: requested, applied: applied)
+            case .unchanged(_, let rate, _), .changed(_, let rate, _):
+                appliedRate = rate
+            case .bitDepthFailed(_, let rate, _, let message):
+                appliedRate = rate
+                bitDepthError = message
             case .failed(let message):
                 self.model.sync = .failed(message)
                 Diagnostics.shared.error("\(reason)：\(message)")
+                self.devices = self.audio.outputDevices()
+                self.refreshUI()
+                if self.pendingApply { self.applyCurrentFormat(reason: "处理切换期间收到的新状态") }
+                return
+            }
+
+            if let bitDepthError {
+                let fallbackNote = abs(appliedRate - sourceRate) < 0.5
+                    ? ""
+                    : "采样率已回退到 \(SourceAudioFormat.formatRate(appliedRate))；"
+                self.model.sync = .bitDepthMismatch(rate: appliedRate, message: fallbackNote + bitDepthError)
+                Diagnostics.shared.warning("\(reason)：\(bitDepthError)")
+            } else if abs(sourceRate - appliedRate) < 0.5 {
+                self.model.sync = .matched(appliedRate)
+            } else {
+                self.model.sync = .fallback(requested: sourceRate, applied: appliedRate)
             }
             self.devices = self.audio.outputDevices()
             self.refreshUI()
@@ -365,6 +407,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
         Diagnostics.shared.info("\(player.displayName) 数据源=\(enabled)")
         refreshUI()
         if enabled { source.refreshNow() }
+    }
+
+    func setBitDepthMode(_ mode: BitDepthMode) {
+        guard settings.bitDepthMode != mode else { return }
+        settings.bitDepthMode = mode
+        Diagnostics.shared.info("位深模式=\(mode.description)")
+        refreshUI()
+        applyCurrentFormat(reason: "用户更改位深模式")
     }
 
     func setMenuBarStyle(_ style: MenuBarStyle) {
@@ -485,8 +535,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
     func showDiagnostics() {
         popover.performClose(nil)
         let sourceText = MusicPlayerID.allCases.map { sourceTitle(for: $0) }.joined(separator: "\n")
-        let deviceText = devices.map {
-            "• \($0.name) [\($0.uid)]：\(SourceAudioFormat.formatRate($0.sampleRate))\($0.isDefault ? "（默认）" : "")"
+        let deviceText = devices.map { device -> String in
+            var format = SourceAudioFormat.formatRate(device.sampleRate)
+            if let bitDepth = device.bitDepth { format += " · \(bitDepth)-bit" }
+            let supportedBits = device.supportedBitDepths.isEmpty
+                ? ""
+                : "（可用 \(device.supportedBitDepths.map(String.init).joined(separator: "/"))-bit）"
+            return "• \(device.name) [\(device.uid)]：\(format)\(supportedBits)\(device.isDefault ? "（默认）" : "")"
         }.joined(separator: "\n")
         let text = """
         应用版本：\(model.version)
@@ -495,6 +550,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
         \(sourceText)
         \(outputTitle)
         自动切换：\(settings.autoSwitch ? "开启" : "关闭")
+        位深模式：\(settings.bitDepthMode.description)
         当前播放器：\(activeDetection?.player.displayName ?? "无")
         目标设备：\(settings.selectedDeviceUID ?? "跟随系统默认")
         当前来源：\(activeDetection?.identifier ?? "无")
