@@ -13,6 +13,9 @@ enum SnapshotRenderer {
             NSApp.appearance = NSAppearance(named: appearance)
             render(PanelView(model: demoModel(playing: true)), to: outputDirectory.appendingPathComponent("panel-\(name).png"), appearance: appearance)
             render(PanelView(model: demoModel(playing: true, fixedBitDepth: 32)), to: outputDirectory.appendingPathComponent("panel-fixed-bit-\(name).png"), appearance: appearance)
+            for rate in [44_100.0, 192_000, 352_800] {
+                render(PanelView(model: demoModel(playing: true, rate: rate)), to: outputDirectory.appendingPathComponent("panel-\(Int(rate / 1_000))-\(name).png"), appearance: appearance)
+            }
             render(PanelView(model: demoModel(playing: false)), to: outputDirectory.appendingPathComponent("panel-idle-\(name).png"), appearance: appearance)
             renderMenuBar(to: outputDirectory.appendingPathComponent("menubar-\(name).png"), dark: name == "dark")
             render(AboutView(firstLaunch: true) {}, to: outputDirectory.appendingPathComponent("about-\(name).png"), appearance: appearance)
@@ -23,7 +26,7 @@ enum SnapshotRenderer {
     /// README hero: brand copy on the left, light + dark panels on the right.
     private static func renderShowcase(to directory: URL) {
         guard
-            let light = NSImage(contentsOf: directory.appendingPathComponent("panel-light.png")),
+            let light = NSImage(contentsOf: directory.appendingPathComponent("panel-352-light.png")),
             let dark = NSImage(contentsOf: directory.appendingPathComponent("panel-dark.png"))
         else { return }
         let format = SourceAudioFormat(sampleRate: 96_000, bitDepth: 24, channels: 2, codec: "FLAC")
@@ -32,15 +35,15 @@ enum SnapshotRenderer {
         render(view, to: directory.appendingPathComponent("showcase.png"), appearance: .darkAqua)
     }
 
-    static func demoModel(playing: Bool, fixedBitDepth: Int? = nil) -> PanelModel {
+    static func demoModel(playing: Bool, rate: Double = 96_000, fixedBitDepth: Int? = nil) -> PanelModel {
         let model = PanelModel()
         let info = NSDictionary(contentsOfFile: "Resources/Info.plist")
         model.version = info?["CFBundleShortVersionString"] as? String ?? "dev"
         model.bitDepthMode = fixedBitDepth.map { BitDepthMode.fixed($0) } ?? .follow
-        let format = SourceAudioFormat(sampleRate: 96_000, bitDepth: 24, channels: 2, codec: "FLAC")
+        let format = SourceAudioFormat(sampleRate: rate, bitDepth: rate < 48_000 ? 16 : 24, channels: 2, codec: "FLAC")
         let dac = AudioOutputDevice(
             id: 1, uid: "dac", name: "MOONDROP Dawn Pro",
-            sampleRate: playing ? 96_000 : 44_100,
+            sampleRate: playing ? rate : 44_100,
             supportedRates: [44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000],
             bitDepth: fixedBitDepth ?? (playing ? 24 : 32),
             supportedBitDepths: [16, 24, 32],
@@ -65,7 +68,7 @@ enum SnapshotRenderer {
         ]
         if playing {
             model.activeDetection = DetectedSourceFormat(player: .neteaseMusic, format: format)
-            model.sync = .matched(96_000)
+            model.sync = .matched(rate)
         }
         model.launchAtLogin = true
         model.launchAtLoginAvailable = true
@@ -78,22 +81,32 @@ enum SnapshotRenderer {
         let size = host.fittingSize
         host.frame = NSRect(origin: .zero, size: size)
         let window = NSWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: size.width, height: size.height),
-                              styleMask: [.titled], backing: .buffered, defer: false)
+                              styleMask: [.borderless], backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: appearance)
         window.contentView = host
-        window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        window.setFrameOrigin(NSPoint(x: 0, y: 0))
+        window.orderFrontRegardless()
         host.layoutSubtreeIfNeeded()
         RunLoop.current.run(until: Date().addingTimeInterval(0.4))
-        write(view: host, to: url)
+        write(window: window, to: url)
         window.orderOut(nil)
     }
 
-    private static func write(view: NSView, to url: URL) {
-        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
-        view.cacheDisplay(in: view.bounds, to: rep)
-        try? rep.representation(using: .png, properties: [:])?.write(to: url)
+    private typealias WindowCapture = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+
+    /// Reads the window back from the window server, because Core Animation content does not show up in
+    /// `cacheDisplay`. A process may always capture its own windows; the call is looked up by name
+    /// since newer SDKs hide it.
+    static func write(window: NSWindow, to url: URL) {
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { return }
+        let capture = unsafeBitCast(symbol, to: WindowCapture.self)
+        let includingWindow: UInt32 = 1 << 3, ignoringFraming: UInt32 = 1 << 0, bestResolution: UInt32 = 1 << 3
+        guard let image = capture(.null, includingWindow, UInt32(window.windowNumber), ignoringFraming | bestResolution)?.takeRetainedValue() else {
+            return print("无法截取 \(url.lastPathComponent)")
+        }
+        let bitmap = NSBitmapImageRep(cgImage: image)
+        bitmap.size = window.frame.size
+        try? bitmap.representation(using: .png, properties: [:])?.write(to: url)
     }
 
     private struct ShowcaseView: View {
@@ -103,12 +116,9 @@ enum SnapshotRenderer {
 
         var body: some View {
             ZStack {
-                LinearGradient(colors: [Palette.navy, Color(red: 0.05, green: 0.1, blue: 0.27)], startPoint: .topLeading, endPoint: .bottomTrailing)
-                RadialGradient(colors: [Palette.electric.opacity(0.45), .clear], center: .init(x: 0.78, y: 0.35), startRadius: 0, endRadius: 520)
-                WaveGlyph(heights: Self.waveHeights, barWidth: 4)
-                .fill(Palette.brandGradient)
-                .opacity(0.08)
-                .frame(width: 1300, height: 340)
+                Palette.stage
+                RadialGradient(colors: [Spectrum.rate(192_000).color.opacity(0.4), .clear], center: .init(x: 0.78, y: 0.4), startRadius: 0, endRadius: 760)
+                SampleField(rate: 44_100, hue: .rate(192_000)).frame(height: 420).opacity(0.25)
 
                 HStack(alignment: .center, spacing: 70) {
                     copy
@@ -117,13 +127,6 @@ enum SnapshotRenderer {
             }
             .frame(width: 1680, height: 940)
             .clipped()
-        }
-
-        private static let waveHeights: [CGFloat] = (0..<70).map { index in
-            let x = Double(index) / 69
-            let envelope: Double = exp(-pow((x - 0.5) * 3.4, 2))
-            let ripple: Double = 0.55 + 0.45 * abs(sin(Double(index) * 1.3))
-            return CGFloat(0.04 + 0.9 * envelope * ripple)
         }
 
         private var copy: some View {
@@ -175,16 +178,16 @@ enum SnapshotRenderer {
 
         private var panels: some View {
             ZStack(alignment: .topLeading) {
-                panel(light).offset(x: 0, y: 40).rotationEffect(.degrees(-3))
-                panel(dark).offset(x: 230, y: 0)
+                panel(light).offset(x: 0, y: 60).rotationEffect(.degrees(-3))
+                panel(dark).offset(x: 245, y: 20)
             }
-            .frame(width: 640, height: 820, alignment: .topLeading)
+            .frame(width: 650, height: 760, alignment: .topLeading)
         }
 
         private func panel(_ image: NSImage) -> some View {
             Image(nsImage: image)
                 .resizable()
-                .frame(width: image.size.width * 0.95, height: image.size.height * 0.95)
+                .frame(width: image.size.width * 1.12, height: image.size.height * 1.12)
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.white.opacity(0.15), lineWidth: 1))
                 .shadow(color: .black.opacity(0.5), radius: 30, y: 16)

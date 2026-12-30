@@ -10,6 +10,17 @@ enum StatusItemRenderer {
         case switching
     }
 
+    /// Everything the image depends on; an unchanged key means an unchanged image.
+    struct Key: Equatable {
+        let style: MenuBarStyle
+        let phase: Phase
+        let format: SourceAudioFormat?
+    }
+
+    static func image(for key: Key) -> NSImage {
+        image(style: key.style, phase: key.phase, format: key.format)
+    }
+
     private static let height: CGFloat = 22
     private static let glyphWidth: CGFloat = 15
 

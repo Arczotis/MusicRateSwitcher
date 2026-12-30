@@ -36,8 +36,9 @@ MusicRateSwitcher lives in the menu bar, **reads the real source format of the t
 | 🎚️ **Follows the player that's actually audible** | Uses Core Audio process objects to see which player is producing output, so a paused app can't take over |
 | 🔁 **Smart fallback** | If the device can't do the source rate, prefers the same rate family (176.4 → 88.2 kHz) |
 | 🎧 **Follow or pin a device** | Follow the system default output or pin a specific DAC; handles hot-plugging and default-device changes |
+| ⚡ **Event driven** | Playback and device changes arrive as system notifications; with no player running, nothing is polled |
 | 🪶 **Lightweight and read-only** | Never captures, copies, stores, or exports audio; native Swift, under 2 MB |
-| ✨ **Redesigned UI** | New control panel and menu bar indicator in 1.3, at home in both light and dark mode |
+| 🌈 **Rates have colours** | Each sample rate has its own hue along the spectrum, and the whole panel changes with the track, so one glance tells you the rate |
 
 ## Screenshots
 
@@ -52,15 +53,16 @@ MusicRateSwitcher lives in the menu bar, **reads the real source format of the t
 
 Click the menu bar icon to open the control panel:
 
-- **Now playing card** — source sample rate, bit depth, codec, and channels. The source → output chain shows the source rate alongside the output device's actual sample rate and physical bit depth, plus match status (matched / fallback / bit depth not applied / failed).
-- **Players** — live status of all four sources. Toggle each one on or off, click a row to open the app; the audible player shows animated level bars.
-- **Output device** — switch the target device and see every rate it supports, with the current one highlighted.
-- **Preferences** — output bit-depth mode, menu bar style, and launch at login. The footer has re-detect (⌘R), Audio MIDI Setup, diagnostics, about, and quit (⌘Q). Right-click the menu bar icon for a quick menu.
+- **Sample display** — the source rate in large type with bit depth and codec beside it. The waveform behind it is marked with its samples: the higher the rate, the denser the dots. One line below says what the output device is doing (matched / fallback / bit depth not applied / failed, and why), and the scale lists every rate the device supports with the current one lit.
+- **Colour is the rate** — 44.1 coral, 48 orange, 88.2 gold, 96 green, 176.4 cyan, 192 blue, 352.8 indigo, 384 violet.
+- **Players** — live status of all four sources. Click an icon to open the app, use the switch to enable or disable it; the audible one lights up.
+- **Output** — click the device row to change the target; pick the output bit depth right in the segmented control, where depths the device lacks are dimmed.
+- **The rest** — menu bar style and launch at login; the footer has re-detect (⌘R), Audio MIDI Setup, diagnostics, about, and quit (⌘Q). Right-click the menu bar icon for a quick menu; Esc closes the panel.
 
 **Output bit-depth mode**: choose **Follow Music** or a **fixed depth** (16 / 24 / 32-bit, plus any other 8…64-bit depths reported by the selected device).
 - **Follow Music** (default): sets the output stream's physical bit depth when the source reports one; leaves the device's current bit depth alone when the source depth is unknown (e.g. some lossy codecs).
 - **Fixed**: keeps the chosen physical bit depth across track changes and only follows sample rate. Applied immediately on selection (even while idle) and re-applied at app launch.
-- Writes only formats from `kAudioStreamPropertyAvailablePhysicalFormats`, preferring the stream's current format family, mixable/non-mixable flag, channel count, and LPCM flags. If the device can't do the requested bit depth, the badge shows **位深未生效** with details on hover, leaves the device's physical bit depth untouched, and still matches sample rate. The Detailed menu bar style shows the source bit depth; check the panel's signal chain or hover tooltip for the device's actual output bit depth.
+- Writes only formats from `kAudioStreamPropertyAvailablePhysicalFormats`, preferring the stream's current format family, mixable/non-mixable flag, channel count, and LPCM flags. If the device can't do the requested bit depth, the panel's status line explains why and lists the available depths; the app leaves the device's physical bit depth untouched, and still matches sample rate. The Detailed menu bar style shows the source bit depth; check the panel's status line or the hover tooltip for the device's actual output bit depth.
 
 ### Menu bar styles
 
@@ -195,7 +197,7 @@ swift run RateSwitcherSelfTest --test-bit-depth <optional-device-UID>
 
 `dist/` holds only the release archives, never an `.app`: an app bundle in a Spotlight-indexed folder is registered with LaunchServices, and macOS then lists two copies of MusicRateSwitcher — the build and the installed one. Builds land in `.build/app/`; pass `OUT_DIR=<dir>` to `build-app.sh` to put them elsewhere.
 
-Debug builds accept `--snapshot <dir>`, which renders the control panel, menu bar styles, and about window with demo data to PNG — the README screenshots come from this:
+Debug builds accept `--snapshot <dir>`, which renders the control panel, menu bar styles, and about window with demo data to PNG — the README screenshots come from this. `--exercise <dir>` opens the real panel window and clicks through its controls as a UI check, without touching settings or audio devices:
 
 ```bash
 swift build && .build/debug/MusicRateSwitcher --snapshot ./snapshots

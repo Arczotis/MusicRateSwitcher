@@ -1,4 +1,4 @@
-import AppKit
+import Darwin
 import Foundation
 
 public enum MusicPlayerID: String, CaseIterable, Codable, Sendable {
@@ -85,12 +85,13 @@ public protocol SampleRateSource: AnyObject {
     func start()
     func stop()
     func refreshNow()
+    /// Tells the source whether its player is currently sending audio to an output device, so it can
+    /// look for track changes quickly while there is something to hear and rest otherwise.
+    func setAudible(_ audible: Bool)
 }
 
 public extension SampleRateSource {
-    var activityProcessIDs: [pid_t] {
-        NSRunningApplication.runningApplications(withBundleIdentifier: player.bundleIdentifier)
-            .filter { !$0.isTerminated }
-            .map(\.processIdentifier)
-    }
+    var activityProcessIDs: [pid_t] { RunningPlayers.shared.processIDs(for: player) }
+
+    func setAudible(_ audible: Bool) {}
 }

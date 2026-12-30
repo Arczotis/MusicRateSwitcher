@@ -56,15 +56,32 @@ private struct StreamBitDepthChange {
     let target: AudioStreamBasicDescription
 }
 
+/// The parts of a device that only change when hardware is plugged, unplugged or reconfigured.
+/// Reading them takes a dozen round trips to coreaudiod, so they are cached between switches.
+private struct DeviceCapabilities {
+    let uid: String
+    let name: String
+    let supportedRates: [Double]
+    let streamIDs: [AudioObjectID]
+    let supportedBitDepths: [Int]
+}
+
 public final class CoreAudioController {
     public var onDevicesChanged: (([AudioOutputDevice]) -> Void)?
 
     private let queue = DispatchQueue(label: "io.github.music-rate-switcher.core-audio", qos: .userInitiated)
+    /// Property notifications that wake a pending switch. Separate from `queue`, which is blocked waiting.
+    private let signalQueue = DispatchQueue(label: "io.github.music-rate-switcher.core-audio.signal", qos: .userInitiated)
     private var listenerBlock: AudioObjectPropertyListenerBlock?
+    private let cacheLock = NSLock()
+    private var capabilitiesCache: [AudioObjectID: DeviceCapabilities] = [:]
+    /// Devices whose driver ignored a combined rate + bit depth write. Only touched on `queue`.
+    private var separateWriteOnlyUIDs: Set<String> = []
     private let systemObject = AudioObjectID(kAudioObjectSystemObject)
 
     public init() {
-        installListeners()
+        // The first Core Audio call connects to coreaudiod; keep that off the launch path.
+        queue.async { self.installListeners() }
     }
 
     deinit { removeListeners() }
@@ -81,9 +98,11 @@ public final class CoreAudioController {
     }
 
     public func selectedDevice(uid: String?) -> AudioOutputDevice? {
-        let devices = outputDevices()
-        if let uid, let selected = devices.first(where: { $0.uid == uid }) { return selected }
-        return devices.first(where: \.isDefault)
+        let defaultID = defaultOutputDeviceID()
+        if let uid, let id = allDeviceIDs().first(where: { capabilities($0)?.uid == uid && hasOutputStreams($0) }) {
+            return makeDevice(id: id, defaultID: defaultID)
+        }
+        return defaultID.flatMap { makeDevice(id: $0, defaultID: defaultID) }
     }
 
     public func switchSampleRate(
@@ -103,8 +122,9 @@ public final class CoreAudioController {
         }
     }
 
-    /// Switches the nominal sample rate first, then writes `targetBitDepth` to the physical format
-    /// of each output stream. Passing `nil` for `targetBitDepth` leaves physical bit depth unchanged.
+    /// Applies the sample rate and, unless `targetBitDepth` is `nil`, the physical bit depth of each
+    /// output stream. When both differ they are written together, so the device reconfigures once
+    /// instead of twice; drivers that ignore the combined write get the rate first, then the depth.
     public func switchFormat(
         sourceRate: Double,
         targetBitDepth: Int?,
@@ -112,6 +132,7 @@ public final class CoreAudioController {
         completion: @escaping (OutputFormatSwitchResult) -> Void
     ) {
         queue.async {
+            let started = DispatchTime.now()
             guard let device = self.selectedDevice(uid: deviceUID) else {
                 return self.finish(.failed("找不到可用的音频输出设备"), completion)
             }
@@ -120,7 +141,11 @@ public final class CoreAudioController {
             }
 
             var didChange = false
-            if abs(device.sampleRate - targetRate) >= 0.5 {
+            let needsRate = abs(device.sampleRate - targetRate) >= 0.5
+            if needsRate, let bitDepth = targetBitDepth, bitDepth > 0,
+               self.applyCombined(bitDepth, sampleRate: targetRate, device: device) {
+                didChange = true
+            } else if needsRate {
                 if let message = self.setNominalSampleRate(targetRate, on: device) {
                     return self.finish(.failed(message), completion)
                 }
@@ -133,7 +158,7 @@ public final class CoreAudioController {
                     didChange = didChange || bitChanged
                 case .failed(let message):
                     let refreshed = self.makeDevice(id: device.id, defaultID: self.defaultOutputDeviceID()) ?? device
-                    let appliedRate = self.nominalSampleRate(device.id) ?? targetRate
+                    let appliedRate = refreshed.sampleRate
                     Diagnostics.shared.warning("输出设备 \(device.name) 位深设置未生效：\(message)")
                     return self.finish(
                         .bitDepthFailed(refreshed, rate: appliedRate, requestedBitDepth: bitDepth, message: message),
@@ -143,12 +168,12 @@ public final class CoreAudioController {
             }
 
             let refreshed = self.makeDevice(id: device.id, defaultID: self.defaultOutputDeviceID()) ?? device
-            let appliedRate = self.nominalSampleRate(device.id) ?? targetRate
+            let appliedRate = refreshed.sampleRate
             if didChange {
                 let beforeDepth = device.bitDepth.map { "\($0)-bit" } ?? "未知位深"
                 let afterDepth = refreshed.bitDepth.map { "\($0)-bit" } ?? "未知位深"
                 Diagnostics.shared.info(
-                    "输出设备 \(device.name)：\(SourceAudioFormat.formatRate(device.sampleRate)) / \(beforeDepth) → \(SourceAudioFormat.formatRate(appliedRate)) / \(afterDepth)"
+                    "输出设备 \(device.name)：\(SourceAudioFormat.formatRate(device.sampleRate)) / \(beforeDepth) → \(SourceAudioFormat.formatRate(appliedRate)) / \(afterDepth)（用时 \((DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000) ms）"
                 )
                 self.finish(.changed(refreshed, rate: appliedRate, bitDepth: refreshed.bitDepth), completion)
             } else {
@@ -157,55 +182,17 @@ public final class CoreAudioController {
         }
     }
 
+    /// Re-reads every device, capabilities included, and reports the result through `onDevicesChanged`.
     public func refresh() {
-        queue.async { self.notifyDevicesChanged() }
-    }
-
-    /// Returns whether the given process currently has at least one active
-    /// Core Audio output stream. This uses the public Audio Process object API
-    /// available on macOS 14.2 and later.
-    public var supportsProcessOutputActivity: Bool {
-        if #available(macOS 14.2, *) { return true }
-        return false
-    }
-
-    public func processOutputActivity(_ pid: pid_t) -> Bool? {
-        guard #available(macOS 14.2, *) else { return nil }
-
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var queriedPID = pid
-        var processObject = AudioObjectID(kAudioObjectUnknown)
-        var size = UInt32(MemoryLayout<AudioObjectID>.size)
-        let translateStatus = withUnsafePointer(to: &queriedPID) { qualifier in
-            AudioObjectGetPropertyData(
-                systemObject,
-                &address,
-                UInt32(MemoryLayout<pid_t>.size),
-                qualifier,
-                &size,
-                &processObject
-            )
+        queue.async {
+            self.separateWriteOnlyUIDs.removeAll()
+            self.invalidateCapabilities()
+            self.notifyDevicesChanged()
         }
-        guard translateStatus == noErr, processObject != kAudioObjectUnknown else { return false }
-
-        address = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyIsRunningOutput,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var isRunning: UInt32 = 0
-        size = UInt32(MemoryLayout<UInt32>.size)
-        return AudioObjectGetPropertyData(processObject, &address, 0, nil, &size, &isRunning) == noErr
-            && isRunning != 0
     }
 
-    public func isProcessProducingOutput(_ pid: pid_t) -> Bool {
-        processOutputActivity(pid) ?? false
-    }
+    /// Whether macOS can tell which processes are sending audio to an output device (14.2 and later).
+    public var supportsProcessOutputActivity: Bool { ProcessOutputMonitor.isSupported }
 
     private func finish<T>(
         _ result: T,
@@ -252,29 +239,145 @@ public final class CoreAudioController {
     }
 
     private func makeDevice(id: AudioObjectID, defaultID: AudioObjectID?) -> AudioOutputDevice? {
+        guard let capabilities = capabilities(id), let rate = nominalSampleRate(id) else { return nil }
+        return AudioOutputDevice(
+            id: id,
+            uid: capabilities.uid,
+            name: capabilities.name,
+            sampleRate: rate,
+            supportedRates: capabilities.supportedRates,
+            bitDepth: capabilities.streamIDs.lazy.compactMap { self.physicalFormat($0) }.first.map { Int($0.mBitsPerChannel) },
+            supportedBitDepths: capabilities.supportedBitDepths,
+            isDefault: id == defaultID
+        )
+    }
+
+    private func capabilities(_ id: AudioObjectID) -> DeviceCapabilities? {
+        cacheLock.lock()
+        let cached = capabilitiesCache[id]
+        cacheLock.unlock()
+        if let cached { return cached }
+
         guard
             let uid = stringProperty(id, selector: kAudioDevicePropertyDeviceUID),
-            let name = stringProperty(id, selector: kAudioObjectPropertyName),
-            let rate = nominalSampleRate(id)
+            let name = stringProperty(id, selector: kAudioObjectPropertyName)
         else { return nil }
         let streamIDs = outputStreamIDs(id)
-        let physicalFormats = streamIDs.compactMap { physicalFormat($0) }
         var commonBitDepths: Set<Int>?
         for streamID in streamIDs {
             let bits = Set(PhysicalFormatMatcher.supportedBitDepths(in: availablePhysicalOptions(streamID)))
             guard !bits.isEmpty else { continue }
             commonBitDepths = commonBitDepths.map { $0.intersection(bits) } ?? bits
         }
-        return AudioOutputDevice(
-            id: id,
+        let result = DeviceCapabilities(
             uid: uid,
             name: name,
-            sampleRate: rate,
             supportedRates: availableSampleRates(id),
-            bitDepth: physicalFormats.first.map { Int($0.mBitsPerChannel) },
-            supportedBitDepths: commonBitDepths?.sorted() ?? [],
-            isDefault: id == defaultID
+            streamIDs: streamIDs,
+            supportedBitDepths: commonBitDepths?.sorted() ?? []
         )
+        // A device that is still coming up reports no rates yet; keep asking until it does.
+        if !result.supportedRates.isEmpty {
+            cacheLock.lock()
+            capabilitiesCache[id] = result
+            cacheLock.unlock()
+        }
+        return result
+    }
+
+    private func invalidateCapabilities() {
+        cacheLock.lock()
+        capabilitiesCache.removeAll()
+        cacheLock.unlock()
+    }
+
+    /// Writes rate and bit depth as one physical format. Returns false, leaving the caller to apply
+    /// them separately, when the device cannot take both at once.
+    private func applyCombined(_ bitDepth: Int, sampleRate: Double, device: AudioOutputDevice) -> Bool {
+        guard !separateWriteOnlyUIDs.contains(device.uid) else { return false }
+        let streamIDs = outputStreamIDs(device.id)
+        guard streamIDs.count == 1, let streamID = streamIDs.first,
+              let current = physicalFormat(streamID), Int(current.mBitsPerChannel) != bitDepth
+        else { return false }
+
+        var address = Self.address(kAudioStreamPropertyPhysicalFormat)
+        var settable = DarwinBoolean(false)
+        guard AudioObjectIsPropertySettable(streamID, &address, &settable) == noErr, settable.boolValue else { return false }
+        let ranges = availablePhysicalFormats(streamID)
+        guard let index = PhysicalFormatMatcher.bestIndex(
+            in: ranges.map { physicalOption($0) },
+            sampleRate: sampleRate,
+            bitDepth: bitDepth,
+            current: physicalOption(current)
+        ) else { return false }
+
+        var target = ranges[index].mFormat
+        target.mSampleRate = sampleRate
+        let applied = writeAndWait(
+            object: streamID,
+            address: address,
+            observing: [(device.id, kAudioDevicePropertyNominalSampleRate)],
+            timeout: 1.6,
+            write: { AudioObjectSetPropertyData(streamID, &address, 0, nil, UInt32(MemoryLayout<AudioStreamBasicDescription>.size), &target) },
+            until: {
+                guard let rate = self.nominalSampleRate(device.id), abs(rate - sampleRate) < 0.5,
+                      let format = self.physicalFormat(streamID) else { return false }
+                return Int(format.mBitsPerChannel) == bitDepth && abs(format.mSampleRate - sampleRate) < 0.5
+            }
+        )
+        if applied != .reached {
+            separateWriteOnlyUIDs.insert(device.uid)
+            Diagnostics.shared.info("设备 \(device.name) 不支持同时写入采样率与位深，改为分步设置")
+        }
+        return applied == .reached
+    }
+
+    private enum WriteOutcome: Equatable {
+        case reached
+        case timedOut
+        case rejected(OSStatus)
+    }
+
+    /// Performs `write`, then blocks until `condition` holds. Core Audio applies format changes
+    /// asynchronously and announces them, so the wait ends on the notification itself; the short
+    /// timed re-check only covers drivers that forget to send one.
+    private func writeAndWait(
+        object: AudioObjectID,
+        address: AudioObjectPropertyAddress,
+        observing extra: [(AudioObjectID, AudioObjectPropertySelector)] = [],
+        timeout: TimeInterval,
+        write: () -> OSStatus,
+        until condition: () -> Bool
+    ) -> WriteOutcome {
+        let changed = DispatchSemaphore(value: 0)
+        let block: AudioObjectPropertyListenerBlock = { _, _ in changed.signal() }
+        let targets = [(object, address)] + extra.map { ($0.0, Self.address($0.1)) }
+        for (id, address) in targets {
+            var address = address
+            AudioObjectAddPropertyListenerBlock(id, &address, signalQueue, block)
+        }
+        defer {
+            for (id, address) in targets {
+                var address = address
+                AudioObjectRemovePropertyListenerBlock(id, &address, signalQueue, block)
+            }
+        }
+
+        let status = write()
+        guard status == noErr else { return .rejected(status) }
+        let deadline = DispatchTime.now() + timeout
+        while !condition() {
+            guard DispatchTime.now() < deadline else { return .timedOut }
+            _ = changed.wait(timeout: min(.now() + .milliseconds(20), deadline))
+        }
+        return .reached
+    }
+
+    private static func address(
+        _ selector: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
+    ) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
     }
 
     private func setNominalSampleRate(_ target: Double, on device: AudioOutputDevice) -> String? {
@@ -290,25 +393,22 @@ public final class CoreAudioController {
         }
 
         var mutableTarget = target
-        let status = AudioObjectSetPropertyData(
-            device.id,
-            &address,
-            0,
-            nil,
-            UInt32(MemoryLayout<Double>.size),
-            &mutableTarget
+        let outcome = writeAndWait(
+            object: device.id,
+            address: address,
+            timeout: 1.6,
+            write: { AudioObjectSetPropertyData(device.id, &address, 0, nil, UInt32(MemoryLayout<Double>.size), &mutableTarget) },
+            until: { self.nominalSampleRate(device.id).map { abs($0 - target) < 0.5 } ?? false }
         )
-        guard status == noErr else {
+        switch outcome {
+        case .reached:
+            return nil
+        case .rejected(let status):
             return "切换 \(device.name) 失败（Core Audio \(Self.fourCC(status))）"
-        }
-
-        let applied = waitForSampleRate(target, on: device.id, timeout: 1.6)
-            ?? nominalSampleRate(device.id)
-            ?? device.sampleRate
-        guard abs(applied - target) < 0.5 else {
+        case .timedOut:
+            let applied = nominalSampleRate(device.id) ?? device.sampleRate
             return "设备没有应用请求的采样率（当前 \(SourceAudioFormat.formatRate(applied))）"
         }
-        return nil
     }
 
     private func setPhysicalBitDepth(
@@ -366,18 +466,22 @@ public final class CoreAudioController {
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
-            let status = AudioObjectSetPropertyData(
-                change.streamID,
-                &address,
-                0,
-                nil,
-                UInt32(MemoryLayout<AudioStreamBasicDescription>.size),
-                &target
+            let outcome = writeAndWait(
+                object: change.streamID,
+                address: address,
+                timeout: 1.6,
+                write: { AudioObjectSetPropertyData(change.streamID, &address, 0, nil, UInt32(MemoryLayout<AudioStreamBasicDescription>.size), &target) },
+                until: {
+                    guard let current = self.physicalFormat(change.streamID) else { return false }
+                    return Int(current.mBitsPerChannel) == bitDepth && abs(current.mSampleRate - sampleRate) < 0.5
+                }
             )
-            guard status == noErr else {
+            switch outcome {
+            case .reached:
+                continue
+            case .rejected(let status):
                 return .failed("切换 \(device.name) 位深失败（Core Audio \(Self.fourCC(status))）")
-            }
-            guard waitForPhysicalBitDepth(bitDepth, sampleRate: sampleRate, streamID: change.streamID, timeout: 1.6) else {
+            case .timedOut:
                 let actual = physicalFormat(change.streamID).map { "\($0.mBitsPerChannel)-bit" } ?? "未知"
                 return .failed("设备 \(device.name) 没有应用 \(bitDepth)-bit（当前 \(actual)）")
             }
@@ -461,24 +565,6 @@ public final class CoreAudioController {
         )
     }
 
-    private func waitForPhysicalBitDepth(
-        _ bitDepth: Int,
-        sampleRate: Double,
-        streamID: AudioObjectID,
-        timeout: TimeInterval
-    ) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        repeat {
-            Thread.sleep(forTimeInterval: 0.06)
-            if let current = physicalFormat(streamID),
-               Int(current.mBitsPerChannel) == bitDepth,
-               abs(current.mSampleRate - sampleRate) < 0.5 {
-                return true
-            }
-        } while Date() < deadline
-        return false
-    }
-
     private func nominalSampleRate(_ id: AudioObjectID) -> Double? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyNominalSampleRate,
@@ -488,15 +574,6 @@ public final class CoreAudioController {
         var value = 0.0
         var size = UInt32(MemoryLayout<Double>.size)
         return AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr ? value : nil
-    }
-
-    private func waitForSampleRate(_ target: Double, on id: AudioObjectID, timeout: TimeInterval) -> Double? {
-        let deadline = Date().addingTimeInterval(timeout)
-        repeat {
-            Thread.sleep(forTimeInterval: 0.08)
-            if let current = nominalSampleRate(id), abs(current - target) < 0.5 { return current }
-        } while Date() < deadline
-        return nil
     }
 
     private func availableSampleRates(_ id: AudioObjectID) -> [Double] {
@@ -546,7 +623,8 @@ public final class CoreAudioController {
 
     private func installListeners() {
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.queue.async { self?.notifyDevicesChanged() }
+            self?.invalidateCapabilities()
+            self?.notifyDevicesChanged()
         }
         listenerBlock = block
         var defaultAddress = AudioObjectPropertyAddress(

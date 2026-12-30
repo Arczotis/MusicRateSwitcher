@@ -98,17 +98,41 @@ extension MusicPlayerID {
     }
 
     var applicationURL: URL? {
-        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier)
+        if let cached = Self.urlCache[self] { return cached }
+        let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier)
+        Self.urlCache[self] = .some(url)
+        return url
     }
 
+    var isInstalled: Bool { applicationURL != nil }
+
+    /// Small copy of the app's icon: the full set of representations runs to megabytes per app.
     var applicationIcon: NSImage? {
         if let cached = Self.iconCache[self] { return cached }
         guard let url = applicationURL else { return nil }
-        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        let source = NSWorkspace.shared.icon(forFile: url.path)
+        let size = NSSize(width: 40, height: 40)
+        let pixels = 80
+        guard let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ) else { return source }
+        bitmap.size = size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+        NSGraphicsContext.current?.imageInterpolation = .high
+        source.draw(in: NSRect(origin: .zero, size: size))
+        NSGraphicsContext.restoreGraphicsState()
+        let icon = NSImage(size: size)
+        icon.addRepresentation(bitmap)
         Self.iconCache[self] = icon
         return icon
     }
 
+    /// Forgets where the players live, so an app installed or removed since is noticed.
+    static func refreshInstallations() { urlCache.removeAll() }
+
+    private static var urlCache: [MusicPlayerID: URL?] = [:]
     private static var iconCache: [MusicPlayerID: NSImage] = [:]
 }
 

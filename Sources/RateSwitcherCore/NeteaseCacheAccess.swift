@@ -26,6 +26,9 @@ public final class NeteaseCacheAccess {
     private let defaults: UserDefaults
     private var scopedURL: URL?
     private var didStartAccess = false
+    /// Resolving a bookmark is a round trip to another process; the answer only changes on a new grant.
+    private var resolvedDirectory: URL??
+    private let lock = NSRecursiveLock()
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -35,6 +38,15 @@ public final class NeteaseCacheAccess {
 
     /// Directory the user picked, resolved from the stored bookmark.
     public var grantedDirectory: URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let resolvedDirectory { return resolvedDirectory }
+        let directory = resolveGrantedDirectory()
+        resolvedDirectory = .some(directory)
+        return directory
+    }
+
+    private func resolveGrantedDirectory() -> URL? {
         if let data = defaults.data(forKey: Key.bookmark), let url = Self.resolve(data) {
             refreshIfStale(data)
             return url
@@ -61,6 +73,8 @@ public final class NeteaseCacheAccess {
     /// launch and after the user picks a folder.
     @discardableResult
     public func startAccess() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
         guard let url = grantedDirectory else { return false }
         if !didStartAccess || scopedURL != url {
             scopedURL?.stopAccessingSecurityScopedResource()
@@ -74,6 +88,8 @@ public final class NeteaseCacheAccess {
     }
 
     public func stopAccess() {
+        lock.lock()
+        defer { lock.unlock() }
         scopedURL?.stopAccessingSecurityScopedResource()
         scopedURL = nil
         didStartAccess = false
@@ -85,6 +101,8 @@ public final class NeteaseCacheAccess {
     /// - Returns: true when a security-scoped bookmark could be persisted.
     @discardableResult
     public func grant(_ url: URL) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
         let directory = url.standardizedFileURL
         defaults.set(directory.path, forKey: Key.path)
 
@@ -95,13 +113,17 @@ public final class NeteaseCacheAccess {
         } else {
             defaults.removeObject(forKey: Key.bookmark)
         }
+        resolvedDirectory = nil
         stopAccess()
         startAccess()
         return stored
     }
 
     public func revoke() {
+        lock.lock()
+        defer { lock.unlock() }
         stopAccess()
+        resolvedDirectory = nil
         defaults.removeObject(forKey: Key.bookmark)
         defaults.removeObject(forKey: Key.path)
     }

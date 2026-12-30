@@ -1,4 +1,3 @@
-import AppKit
 import CSQLite
 import Darwin
 import Foundation
@@ -54,77 +53,68 @@ public final class QQMusicPlaybackMonitor: SampleRateSource {
     public var onStateChanged: ((SampleRateSourceState) -> Void)?
     public var onFormatChanged: ((DetectedSourceFormat) -> Void)?
 
-    private struct OpenAudioFile {
-        let url: URL
-        let offset: Int64
-        let openFlags: UInt32
-    }
-
     private let queue = DispatchQueue(label: "io.github.music-rate-switcher.qq-music", qos: .userInitiated)
     private let cacheDatabaseURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Containers/com.tencent.QQMusicMac/Data/Library/Application Support/QQMusicMac/iRRCache/rrdbcache.sqlite")
-    private var timer: DispatchSourceTimer?
+    private var poller: PlayerPoller!
+    private let scanner = OpenAudioFileScanner()
+    private var selector = ActiveFileSelector()
     private var pid: pid_t?
     private var activeURL: URL?
+    private var activeSince = DispatchTime(uptimeNanoseconds: 0)
     private var lastFormat: SourceAudioFormat?
     private var lastState: SampleRateSourceState?
-    private var previousOffsets: [URL: Int64] = [:]
+    private var indexSignature: [FileStamp] = []
+    private var indexedURL: URL?
     private var metadataCache: [String: QQMusicSongMetadata] = [:]
     private var metadataFailures: Set<String> = []
     private var pendingSongID: String?
 
-    public init() {}
+    public init() {
+        poller = PlayerPoller(player: player, queue: queue) { [weak self] in self?.poll(force: $0) }
+    }
 
     deinit { stop() }
 
-    public func start() { startPolling(interval: 0.8) }
-
-    public func startPolling(interval: TimeInterval) {
+    public func start() {
         queue.async {
-            guard self.timer == nil else { return }
-            let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now(), repeating: interval, leeway: .milliseconds(120))
-            timer.setEventHandler { [weak self] in self?.poll() }
-            self.timer = timer
-            timer.resume()
-            self.poll(force: true)
+            guard !self.poller.isStarted else { return }
+            self.poller.start()
             Diagnostics.shared.info("QQ 音乐播放监视器已启动")
         }
     }
 
     public func stop() {
         queue.sync {
-            timer?.setEventHandler {}
-            timer?.cancel()
-            timer = nil
-            activeURL = nil
-            pendingSongID = nil
-            previousOffsets.removeAll()
+            poller.stop()
+            reset()
         }
     }
 
-    public func refreshNow() { queue.async { self.poll(force: true) } }
+    public func refreshNow() { queue.async { self.poller.fire(force: true) } }
+
+    public func setAudible(_ audible: Bool) { queue.async { self.poller.setAudible(audible) } }
 
     private func poll(force: Bool = false) {
-        guard let runningPID = currentPID() else {
-            resetForMissingApp()
+        let pids = activityProcessIDs
+        guard let runningPID = pids.first else {
+            if pid != nil { Diagnostics.shared.info("QQ 音乐已退出") }
+            reset()
             emit(.appNotRunning)
             return
         }
         if runningPID != pid {
+            reset()
             pid = runningPID
-            activeURL = nil
-            lastFormat = nil
-            pendingSongID = nil
-            previousOffsets.removeAll()
             Diagnostics.shared.info("检测到 QQ 音乐进程 PID=\(runningPID)")
         }
 
         // 臻品母带等 Hi-Res 曲目只落在 iDownloadProxy/tp2p/.tpfs/duty，从不进 rrdbcache 的
         // Cache 表，所以先看进程当前打开的音频文件（路径由内核给出，无需完全磁盘访问权限），
         // 只有拿不到时才退回 type=2 索引。
-        let openFiles = activityProcessIDs.flatMap { enumerateOpenAudioFiles(pid: $0) }
-        let url = selectActiveFile(from: openFiles)?.url ?? mostRecentlyAccessedAudioURL()
+        let openFiles = pids.flatMap { scanner.scan(pid: $0, extensions: Self.audioExtensions) }
+        let url = selector.select(from: openFiles, at: ProcessInfo.processInfo.systemUptime)
+            .map { $0 == activeURL?.path ? activeURL! : URL(fileURLWithPath: $0) } ?? mostRecentlyAccessedAudioURL()
         guard let url else {
             emit(.waitingForPlayback)
             return
@@ -132,6 +122,7 @@ public final class QQMusicPlaybackMonitor: SampleRateSource {
         let changedFile = url != activeURL
         if changedFile {
             activeURL = url
+            activeSince = .now()
             lastFormat = nil
             pendingSongID = nil
             emit(.detecting(url.lastPathComponent))
@@ -142,10 +133,18 @@ public final class QQMusicPlaybackMonitor: SampleRateSource {
         let fileExtension = url.pathExtension.lowercased()
         if !Self.encryptedExtensions.contains(fileExtension) {
             do {
-                let format = try readFormat(at: url)
+                let format = try AudioHeaderReader.readFormat(at: url)
                 accept(format, url: url, identifier: url.path)
                 return
             } catch {
+                // 刚创建的文件可能还没写完文件头：先快速重试，别急着用回退格式触发一次错误切换。
+                if DispatchTime.now() < activeSince + Self.headerGrace {
+                    queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                        guard let self, self.activeURL == url, self.lastFormat == nil else { return }
+                        self.poller.fire(force: false)
+                    }
+                    return
+                }
                 Diagnostics.shared.warning("QQ 音乐本地音频头解析失败：\(error.localizedDescription)")
             }
         }
@@ -164,73 +163,33 @@ public final class QQMusicPlaybackMonitor: SampleRateSource {
         }
     }
 
-    private func currentPID() -> pid_t? {
-        NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleIdentifier)
-            .first(where: { !$0.isTerminated })?.processIdentifier
+    private static let headerGrace: TimeInterval = 1.5
+
+    private struct FileStamp: Equatable {
+        let seconds: Int
+        let nanoseconds: Int
+        let size: Int64
     }
 
-    /// 枚举进程当前打开的音频文件。返回的 offset 用于在多个候选中挑出真正在读的那个。
-    private func enumerateOpenAudioFiles(pid: pid_t) -> [OpenAudioFile] {
-        let estimatedBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-        guard estimatedBytes > 0 else { return [] }
-
-        let itemSize = MemoryLayout<proc_fdinfo>.stride
-        var descriptors = [proc_fdinfo](
-            repeating: proc_fdinfo(proc_fd: 0, proc_fdtype: 0),
-            count: Int(estimatedBytes) / itemSize + 32
-        )
-        let actualBytes = descriptors.withUnsafeMutableBytes { buffer in
-            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, buffer.baseAddress, Int32(buffer.count))
+    /// 索引数据库（含 WAL）的修改时间与大小；没变就不必重新查询。
+    private func currentIndexSignature() -> [FileStamp] {
+        ["", "-wal"].map { suffix in
+            var info = stat()
+            guard stat(cacheDatabaseURL.path + suffix, &info) == 0 else { return FileStamp(seconds: 0, nanoseconds: 0, size: -1) }
+            return FileStamp(seconds: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec, size: info.st_size)
         }
-        guard actualBytes > 0 else { return [] }
-
-        var results: [OpenAudioFile] = []
-        for descriptor in descriptors.prefix(Int(actualBytes) / itemSize) where descriptor.proc_fdtype == PROX_FDTYPE_VNODE {
-            var info = vnode_fdinfowithpath()
-            let size = MemoryLayout<vnode_fdinfowithpath>.stride
-            let read = withUnsafeMutablePointer(to: &info) {
-                proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, $0, Int32(size))
-            }
-            guard read == size else { continue }
-            let path: String = withUnsafePointer(to: &info.pvip.vip_path) {
-                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
-            }
-            guard Self.isAudioPath(path) else { continue }
-            results.append(OpenAudioFile(
-                url: URL(fileURLWithPath: path),
-                offset: info.pfi.fi_offset,
-                openFlags: info.pfi.fi_openflags
-            ))
-        }
-        return results
-    }
-
-    private func selectActiveFile(from files: [OpenAudioFile]) -> OpenAudioFile? {
-        let readable = files.filter { Int32($0.openFlags) & O_ACCMODE != O_WRONLY }
-        var byURL: [URL: OpenAudioFile] = [:]
-        for file in readable.isEmpty ? files : readable {
-            if let existing = byURL[file.url], existing.offset >= file.offset { continue }
-            byURL[file.url] = file
-        }
-        let candidates = Array(byURL.values)
-        defer {
-            var offsets: [URL: Int64] = [:]
-            for file in candidates { offsets[file.url] = file.offset }
-            previousOffsets = offsets
-        }
-        if candidates.count == 1 { return candidates[0] }
-
-        let moving = candidates.compactMap { file -> (OpenAudioFile, Int64)? in
-            guard let old = previousOffsets[file.url] else { return nil }
-            let delta = file.offset - old
-            return delta > 0 ? (file, delta) : nil
-        }
-        if let mostActive = moving.max(by: { $0.1 < $1.1 })?.0 { return mostActive }
-        if let activeURL, let existing = candidates.first(where: { $0.url == activeURL }) { return existing }
-        return candidates.max(by: { $0.offset < $1.offset })
     }
 
     private func mostRecentlyAccessedAudioURL() -> URL? {
+        let signature = currentIndexSignature()
+        if signature != indexSignature || indexedURL.map({ !FileManager.default.fileExists(atPath: $0.path) }) == true {
+            indexSignature = signature
+            indexedURL = queryMostRecentlyAccessedAudioURL()
+        }
+        return indexedURL
+    }
+
+    private func queryMostRecentlyAccessedAudioURL() -> URL? {
         var database: OpaquePointer?
         guard sqlite3_open_v2(cacheDatabaseURL.path, &database, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
               let database
@@ -292,13 +251,6 @@ public final class QQMusicPlaybackMonitor: SampleRateSource {
               mid.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) })
         else { return nil }
         return prefix
-    }
-
-    private func readFormat(at url: URL) throws -> SourceAudioFormat {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        let data = try handle.read(upToCount: 4 * 1_024 * 1_024) ?? Data()
-        return try EncodedAudioParser.parse(data)
     }
 
     private func requestMetadata(songID: String, url: URL, fileExtension: String) {
@@ -369,13 +321,12 @@ public final class QQMusicPlaybackMonitor: SampleRateSource {
         }
     }
 
-    private func resetForMissingApp() {
-        if pid != nil { Diagnostics.shared.info("QQ 音乐已退出") }
+    private func reset() {
         pid = nil
         activeURL = nil
         lastFormat = nil
         pendingSongID = nil
-        previousOffsets.removeAll()
+        selector.reset()
     }
 
     private func emit(_ state: SampleRateSourceState) {

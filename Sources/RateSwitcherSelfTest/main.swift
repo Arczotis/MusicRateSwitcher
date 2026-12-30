@@ -12,9 +12,9 @@ enum SelfTestError: Error, CustomStringConvertible {
 
 var checks = 0
 
-func check(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+func check(_ condition: @autoclosure () throws -> Bool, _ message: String) throws {
     checks += 1
-    if !condition() { throw SelfTestError.failed(message) }
+    if try !condition() { throw SelfTestError.failed(message) }
 }
 
 func makeFLAC(sampleRate: UInt64, bitDepth: UInt64, channels: UInt64, totalSamples: UInt64) -> Data {
@@ -123,6 +123,12 @@ do {
         exit(0)
     }
 
+    if let option = CommandLine.arguments.firstIndex(of: "--bench-switch") {
+        let next = option + 1 < CommandLine.arguments.count ? CommandLine.arguments[option + 1] : nil
+        try runSwitchBenchmark(deviceUID: next)
+        exit(0)
+    }
+
     if let option = CommandLine.arguments.firstIndex(of: "--set-rate"), option + 1 < CommandLine.arguments.count,
        let requestedRate = Double(CommandLine.arguments[option + 1]) {
         let audio = CoreAudioController()
@@ -224,8 +230,12 @@ do {
 
     if let option = CommandLine.arguments.firstIndex(of: "--activity"), option + 1 < CommandLine.arguments.count,
        let pid = pid_t(CommandLine.arguments[option + 1]) {
-        let audio = CoreAudioController()
-        print("AUDIO_OUTPUT_ACTIVE: \(audio.isProcessProducingOutput(pid))")
+        var active = false
+        let monitor = ProcessOutputMonitor()
+        monitor.onChange = { active = !$0.isEmpty }
+        monitor.watch([pid])
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        print("AUDIO_OUTPUT_ACTIVE: \(active)")
     }
 
     let flac = makeFLAC(sampleRate: 96_000, bitDepth: 24, channels: 2, totalSamples: 9_600_000)
@@ -500,6 +510,9 @@ do {
     cacheAccess.revoke()
     try check(!NeteaseCacheAccess(defaults: testDefaults).isGranted, "撤销后不应再报告已授权")
     testDefaults.removePersistentDomain(forName: suiteName)
+
+    try runDetectionTests()
+    try runProcessOutputTest()
 
     print("PASS: \(checks) checks")
 } catch {

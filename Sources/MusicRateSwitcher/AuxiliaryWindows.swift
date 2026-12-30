@@ -53,87 +53,84 @@ struct AboutView: View {
     let firstLaunch: Bool
     let dismiss: () -> Void
 
+    private static let hue = Spectrum.rate(192_000)
+
     private var version: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            ZStack {
-                LinearGradient(colors: [Palette.navy, Palette.deepBlue], startPoint: .top, endPoint: .bottom)
-                RadialGradient(colors: [Palette.electric.opacity(0.5), .clear], center: .center, startRadius: 0, endRadius: 180)
-                VStack(spacing: 10) {
-                    Image(nsImage: NSApp.applicationIconImage)
-                        .resizable()
-                        .frame(width: 92, height: 92)
-                        .shadow(color: Palette.electric.opacity(0.6), radius: 18, y: 4)
-                    Text(firstLaunch ? "欢迎使用 MusicRateSwitcher" : "MusicRateSwitcher")
-                        .font(.system(size: 20, weight: .bold))
-                        .foregroundStyle(.white)
-                    Text("版本 \(version)")
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
-                        .foregroundStyle(Color.white.opacity(0.6))
-                }
-                .padding(.top, 30)
-                .padding(.bottom, 22)
+            VStack(spacing: 0) {
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .frame(width: 88, height: 88)
+                    .shadow(color: Self.hue.color.opacity(0.7), radius: 22)
+                Text(firstLaunch ? "欢迎使用 MusicRateSwitcher" : "MusicRateSwitcher")
+                    .font(.system(size: 21, weight: .semibold))
+                    .padding(.top, 10)
+                Text("版本 \(version)")
+                    .font(.system(size: 12))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.6))
+                    .padding(.top, 3)
+                SpectrumLegend()
+                    .padding(.top, 24)
             }
-            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 36)
+            .padding(.bottom, 18)
+            .padding(.horizontal, 24)
+            .frame(maxWidth: .infinity)
+            .foregroundStyle(.white)
+            .background(alignment: .top) {
+                SampleField(rate: 192_000, hue: Self.hue)
+                    .frame(height: 110)
+                    .padding(.top, 24)
+                    .opacity(0.55)
+            }
+            .background(StageBackground(hue: Self.hue))
 
-            VStack(spacing: 16) {
-                Text("自动识别播放器当前曲目的源采样率，并把 macOS 输出设备切换到匹配的格式，减少不必要的重采样。")
-                    .font(.system(size: 12.5))
-                    .multilineTextAlignment(.center)
+            VStack(spacing: 18) {
+                Text("识别正在播放的曲目，把输出设备切换到同样的采样率。面板和刻度的颜色就是采样率：从 44.1 kHz 的珊瑚红，到 384 kHz 的紫。")
+                    .font(.system(size: 13))
+                    .lineSpacing(3)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-
-                HStack(spacing: 14) {
-                    ForEach(MusicPlayerID.allCases, id: \.self) { player in
-                        VStack(spacing: 5) {
-                            PlayerIcon(player: player, size: 34)
-                            Text(player.displayName)
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 if firstLaunch {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Tip(symbol: "menubar.arrow.up.rectangle", text: "点击菜单栏中的波形图标打开控制面板")
-                        Tip(symbol: "play.circle", text: "在任一受支持的播放器中开始播放即可自动匹配")
-                        Tip(symbol: "lock.shield", text: "网易云的缓存在它自己的容器里：首次使用时在面板点“选择目录”授权一次即可")
+                    VStack(alignment: .leading, spacing: 10) {
+                        Tip(symbol: "menubar.arrow.up.rectangle", text: "点按菜单栏里的波形图标，打开控制面板")
+                        Tip(symbol: "play.circle", text: "在 Apple Music、网易云、QQ 音乐或汽水音乐中开始播放，即自动匹配")
+                        Tip(symbol: "lock.shield", text: "网易云首次使用时，在面板里点“选择目录”授权一次")
                     }
-                    .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.05)))
                 }
 
-                VStack(spacing: 8) {
+                HStack(spacing: 8) {
                     Button {
                         NSWorkspace.shared.open(AuxiliaryWindows.repositoryURL)
                     } label: {
-                        Label("在 GitHub 上点个 Star", systemImage: "star.fill")
+                        Label("GitHub 点 Star", systemImage: "star")
                     }
-                    .buttonStyle(BrandButtonStyle(prominent: true))
+                    .buttonStyle(PanelButtonStyle(prominent: false))
 
                     Button(firstLaunch ? "开始使用" : "关闭", action: dismiss)
-                        .buttonStyle(BrandButtonStyle(prominent: false))
+                        .buttonStyle(PanelButtonStyle(prominent: true))
                         .keyboardShortcut(.defaultAction)
                 }
 
-                HStack(spacing: 6) {
+                HStack(spacing: 14) {
                     Text("Arczotis")
-                    Text("·")
                     Link(AuxiliaryWindows.email, destination: URL(string: "mailto:\(AuxiliaryWindows.email)")!)
-                    Text("·")
                     Text("MIT License")
                 }
-                .font(.system(size: 10.5))
-                .foregroundStyle(.tertiary)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
             }
-            .padding(22)
+            .padding(24)
         }
-        .frame(width: 380)
+        .frame(width: 400)
         .ignoresSafeArea()
     }
 
@@ -142,12 +139,34 @@ struct AboutView: View {
         let text: String
 
         var body: some View {
-            HStack(spacing: 9) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Image(systemName: symbol)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Palette.electric)
-                    .frame(width: 18)
-                Text(text).font(.system(size: 11.5))
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20)
+                Text(text)
+                    .font(.system(size: 12.5))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+/// Explains the colours: each rate in its own hue.
+private struct SpectrumLegend: View {
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(Spectrum.legend, id: \.self) { rate in
+                VStack(spacing: 5) {
+                    Capsule()
+                        .fill(Spectrum.rate(rate).color)
+                        .frame(height: 3)
+                        .shadow(color: Spectrum.rate(rate).color.opacity(0.8), radius: 5)
+                    Text(SourceAudioFormat.rateNumber(rate))
+                        .font(.system(size: 11).width(.condensed))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.8))
+                }
             }
         }
     }
@@ -161,16 +180,9 @@ private struct DiagnosticsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                Image(systemName: "stethoscope")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 32, height: 32)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.brandGradient))
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("诊断摘要").font(.system(size: 15, weight: .semibold))
-                    Text("反馈问题时附上这段信息会很有帮助").font(.system(size: 11)).foregroundStyle(.secondary)
-                }
+            VStack(alignment: .leading, spacing: 2) {
+                Text("诊断摘要").font(.system(size: 17, weight: .semibold))
+                Text("反馈问题时附上这段信息会很有帮助").font(.system(size: 12)).foregroundStyle(.secondary)
             }
             ScrollView {
                 Text(text)
@@ -183,13 +195,14 @@ private struct DiagnosticsView: View {
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.05)))
             HStack {
                 Button("打开日志文件") { NSWorkspace.shared.open(Diagnostics.shared.logURL) }
+                    .buttonStyle(PanelButtonStyle(prominent: false, fullWidth: false))
                 Spacer()
                 Button(copied.value ? "已复制" : "复制摘要") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(text, forType: .string)
                     copied.value = true
                 }
-                .buttonStyle(BrandButtonStyle(prominent: true, fullWidth: false))
+                .buttonStyle(PanelButtonStyle(prominent: true, fullWidth: false))
             }
         }
         .padding(.horizontal, 20)
@@ -199,26 +212,23 @@ private struct DiagnosticsView: View {
     }
 }
 
-struct BrandButtonStyle: ButtonStyle {
+struct PanelButtonStyle: ButtonStyle {
     var prominent: Bool
     var fullWidth = true
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: 13, weight: .semibold))
+            .font(.system(size: 13, weight: .medium))
+            .lineLimit(1)
             .frame(maxWidth: fullWidth ? .infinity : nil)
             .padding(.horizontal, 16)
             .frame(height: 34)
-            .foregroundStyle(prominent ? Color.white : Color.primary)
+            .foregroundStyle(prominent ? Color(nsColor: .windowBackgroundColor) : Color.primary)
             .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(prominent ? AnyShapeStyle(Palette.brandGradient) : AnyShapeStyle(Color.primary.opacity(0.07)))
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.primary.opacity(prominent ? 0.9 : 0.08))
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(prominent ? 0 : 0.08), lineWidth: 0.5)
-            )
-            .opacity(configuration.isPressed ? 0.8 : 1)
+            .opacity(configuration.isPressed ? 0.75 : 1)
             .contentShape(Rectangle())
     }
 }

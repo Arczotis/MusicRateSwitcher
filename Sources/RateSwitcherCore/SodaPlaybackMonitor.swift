@@ -1,4 +1,3 @@
-import AppKit
 import Darwin
 import Foundation
 
@@ -10,7 +9,7 @@ public final class SodaPlaybackMonitor: SampleRateSource {
     public var onFormatChanged: ((DetectedSourceFormat) -> Void)?
 
     public var activityProcessIDs: [pid_t] {
-        guard let root = currentPID() else { return [] }
+        guard let root = RunningPlayers.shared.processIDs(for: player).first else { return [] }
         var result = [root]
         var pending = [root]
         var seen: Set<pid_t> = [root]
@@ -32,58 +31,59 @@ public final class SodaPlaybackMonitor: SampleRateSource {
     private let queue = DispatchQueue(label: "io.github.music-rate-switcher.soda-music", qos: .userInitiated)
     private let cacheDirectory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Containers/com.soda.music/Data/Library/Application Support/SodaMusic/LunaCacheV2", isDirectory: true)
-    private var timer: DispatchSourceTimer?
+    private var poller: PlayerPoller!
     private var pid: pid_t?
     private var activeURL: URL?
     private var lastFormat: SourceAudioFormat?
     private var lastState: SampleRateSourceState?
-    private var parseFailures: [URL: Int] = [:]
+    private var failures = 0
+    private var directoryStamp = timespec()
+    private var lastScan = DispatchTime(uptimeNanoseconds: 0)
 
-    public init() {}
+    /// Files already in the cache keep growing without touching the directory's own timestamp, so the
+    /// folder is still re-listed at this interval even when nothing was added to it.
+    private static let rescanInterval: TimeInterval = 0.8
+    private static let quickRetries = 12
+
+    public init() {
+        poller = PlayerPoller(player: player, queue: queue) { [weak self] in self?.poll(force: $0) }
+    }
 
     deinit { stop() }
 
-    public func start() { startPolling(interval: 0.65) }
-
-    public func startPolling(interval: TimeInterval) {
+    public func start() {
         queue.async {
-            guard self.timer == nil else { return }
-            let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now(), repeating: interval, leeway: .milliseconds(100))
-            timer.setEventHandler { [weak self] in self?.poll() }
-            self.timer = timer
-            timer.resume()
-            self.poll(force: true)
+            guard !self.poller.isStarted else { return }
+            self.poller.start()
             Diagnostics.shared.info("汽水音乐播放监视器已启动")
         }
     }
 
     public func stop() {
         queue.sync {
-            timer?.setEventHandler {}
-            timer?.cancel()
-            timer = nil
-            activeURL = nil
-            parseFailures.removeAll()
+            poller.stop()
+            reset()
         }
     }
 
-    public func refreshNow() { queue.async { self.poll(force: true) } }
+    public func refreshNow() { queue.async { self.poller.fire(force: true) } }
+
+    public func setAudible(_ audible: Bool) { queue.async { self.poller.setAudible(audible) } }
 
     private func poll(force: Bool = false) {
-        guard let runningPID = currentPID() else {
-            resetForMissingApp()
+        guard let runningPID = RunningPlayers.shared.processIDs(for: player).first else {
+            if pid != nil { Diagnostics.shared.info("汽水音乐已退出") }
+            reset()
             emit(.appNotRunning)
             return
         }
         if runningPID != pid {
+            reset()
             pid = runningPID
-            activeURL = nil
-            lastFormat = nil
-            parseFailures.removeAll()
             Diagnostics.shared.info("检测到汽水音乐进程 PID=\(runningPID)")
         }
 
+        guard force || (lastFormat == nil && failures <= Self.quickRetries) || cacheMayHaveChanged() else { return }
         guard let selected = selectCurrentCacheFile() else {
             emit(.waitingForPlayback)
             return
@@ -92,14 +92,15 @@ public final class SodaPlaybackMonitor: SampleRateSource {
         if changedFile {
             activeURL = selected.url
             lastFormat = nil
+            failures = 0
             emit(.detecting(selected.url.lastPathComponent))
             Diagnostics.shared.info("汽水音乐当前缓存：\(selected.url.lastPathComponent)")
         }
         guard changedFile || force || lastFormat == nil else { return }
 
         do {
-            let format = try readFormat(at: selected.url)
-            parseFailures[selected.url] = nil
+            let format = try AudioHeaderReader.readFormat(at: selected.url)
+            failures = 0
             let detection = DetectedSourceFormat(player: player, format: format, identifier: selected.url.path)
             emit(.playing(detection))
             if format != lastFormat || changedFile {
@@ -108,19 +109,30 @@ public final class SodaPlaybackMonitor: SampleRateSource {
                 DispatchQueue.main.async { self.onFormatChanged?(detection) }
             }
         } catch {
-            let failures = (parseFailures[selected.url] ?? 0) + 1
-            parseFailures[selected.url] = failures
+            failures += 1
+            if failures <= Self.quickRetries {
+                queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                    guard let self, self.activeURL == selected.url, self.lastFormat == nil else { return }
+                    self.poller.fire(force: false)
+                }
+            }
             if failures == 1 {
                 Diagnostics.shared.info("等待汽水音乐缓存头写入完整：\(error.localizedDescription)")
-            } else if failures == 12 {
+            } else if failures == Self.quickRetries * 2 {
                 Diagnostics.shared.warning("暂时无法解析汽水音乐缓存：\(error.localizedDescription)")
             }
         }
     }
 
-    private func currentPID() -> pid_t? {
-        NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleIdentifier)
-            .first(where: { !$0.isTerminated })?.processIdentifier
+    private func cacheMayHaveChanged() -> Bool {
+        var info = stat()
+        guard stat(cacheDirectory.path, &info) == 0 else { return true }
+        let stamp = info.st_mtimespec
+        let added = stamp.tv_sec != directoryStamp.tv_sec || stamp.tv_nsec != directoryStamp.tv_nsec
+        guard added || DispatchTime.now() >= lastScan + Self.rescanInterval else { return false }
+        directoryStamp = stamp
+        lastScan = .now()
+        return true
     }
 
     private func selectCurrentCacheFile() -> CacheFile? {
@@ -151,13 +163,6 @@ public final class SodaPlaybackMonitor: SampleRateSource {
         }
     }
 
-    private func readFormat(at url: URL) throws -> SourceAudioFormat {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        let data = try handle.read(upToCount: 4 * 1_024 * 1_024) ?? Data()
-        return try EncodedAudioParser.parse(data)
-    }
-
     private static func directChildren(of parent: pid_t) -> [pid_t] {
         let capacity = proc_listchildpids(parent, nil, 0)
         guard capacity > 0 else { return [] }
@@ -169,12 +174,12 @@ public final class SodaPlaybackMonitor: SampleRateSource {
         return Array(children.prefix(Int(count))).filter { $0 > 0 }
     }
 
-    private func resetForMissingApp() {
-        if pid != nil { Diagnostics.shared.info("汽水音乐已退出") }
+    private func reset() {
         pid = nil
         activeURL = nil
         lastFormat = nil
-        parseFailures.removeAll()
+        failures = 0
+        directoryStamp = timespec()
     }
 
     private func emit(_ state: SampleRateSourceState) {

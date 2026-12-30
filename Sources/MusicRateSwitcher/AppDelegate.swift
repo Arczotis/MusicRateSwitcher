@@ -2,15 +2,15 @@ import AppKit
 import Darwin
 import RateSwitcherCore
 import ServiceManagement
-import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
     private let settings = AppSettings.shared
     private let audio = CoreAudioController()
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let model = PanelModel()
-    private let popover = NSPopover()
+    private lazy var panel = PanelController(model: model)
     private let windows = AuxiliaryWindows()
+    private let outputMonitor = ProcessOutputMonitor()
     private lazy var sources: [MusicPlayerID: SampleRateSource] = [
         .appleMusic: AppleMusicPlaybackMonitor(),
         .neteaseMusic: NeteasePlaybackMonitor(),
@@ -24,45 +24,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
     private var devices: [AudioOutputDevice] = []
     private var switching = false
     private var pendingApply = false
-    private var activityTimer: DispatchSourceTimer?
+    private var sync = SyncState.idle
+    private var watchedPlayers: [pid_t: MusicPlayerID] = [:]
     private var outputActivity: [MusicPlayerID: Bool] = [:]
+    private var playbackActivity: NSObjectProtocol?
+    private var statusImageKey: StatusItemRenderer.Key?
     private var signalSources: [DispatchSourceSignal] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
+        if NSApp.activationPolicy() != .accessory { NSApp.setActivationPolicy(.accessory) }
         model.actions = self
-        configurePopover()
         if let button = statusItem.button {
             button.target = self
             button.action = #selector(statusItemClicked(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            button.toolTip = "音乐播放器自动采样率切换"
+            button.imagePosition = .imageOnly
         }
-
-        configureSources()
-        audio.onDevicesChanged = { [weak self] devices in
-            guard let self else { return }
-            let previousDefault = self.devices.first(where: \.isDefault)?.uid
-            self.devices = devices
-            self.refreshUI()
-            let currentDefault = devices.first(where: \.isDefault)?.uid
-            if previousDefault != nil, previousDefault != currentDefault {
-                self.applyCurrentFormat(reason: "默认输出设备已变化")
-            }
-        }
-
-        devices = audio.outputDevices()
+        updateStatusItem()
         installTerminationHandlers()
-        startActivityPolling()
-        refreshUI()
-        if NeteaseCacheAccess.shared.startAccess() {
-            Diagnostics.shared.info("网易云缓存目录授权已恢复：\(NeteaseCacheAccess.shared.grantedPath ?? "-")")
-        }
+
+        // Everything below talks to other processes (LaunchServices, coreaudiod, the bookmark agent)
+        // and runs on background queues; results arrive on the main queue once the icon is visible.
+        configureSources()
+        audio.onDevicesChanged = { [weak self] in self?.handleDevices($0) }
+        audio.refresh()
+        outputMonitor.onChange = { [weak self] in self?.handleOutput(of: $0) }
         for (player, source) in sources where settings.isSourceEnabled(player) { source.start() }
-        Diagnostics.shared.info("MusicRateSwitcher 已启动，自动切换=\(settings.autoSwitch)，位深模式=\(settings.bitDepthMode.description)")
-        if settings.bitDepthMode.fixedBitDepth != nil {
-            applyCurrentFormat(reason: "启动时应用固定位深")
+        DispatchQueue.global(qos: .userInitiated).async {
+            RunningPlayers.shared.observe { [weak self] _ in DispatchQueue.main.async { self?.updateWatchedPlayers() } }
+            DispatchQueue.main.async { [weak self] in self?.updateWatchedPlayers() }
         }
+        Diagnostics.shared.info("MusicRateSwitcher 已启动，自动切换=\(settings.autoSwitch)，位深模式=\(settings.bitDepthMode.description)")
 
         #if DEBUG
         if ProcessInfo.processInfo.environment["MRS_OPEN_PANEL"] != nil {
@@ -80,19 +72,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        activityTimer?.cancel()
-        activityTimer = nil
         sources.values.forEach { $0.stop() }
         NeteaseCacheAccess.shared.stopAccess()
         Diagnostics.shared.info("MusicRateSwitcher 已退出")
-    }
-
-    private func configurePopover() {
-        let host = NSHostingController(rootView: PanelView(model: model))
-        host.sizingOptions = .preferredContentSize
-        popover.contentViewController = host
-        popover.behavior = .transient
-        popover.animates = true
+        Diagnostics.shared.flush()
     }
 
     private func configureSources() {
@@ -104,6 +87,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
             source.onFormatChanged = { [weak self] detection in
                 self?.handleDetection(detection)
             }
+            // Without per-process output information every running player has to be treated as audible.
+            if !audio.supportsProcessOutputActivity { source.setAudible(true) }
         }
     }
 
@@ -127,7 +112,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
     private func handleDetection(_ detection: DetectedSourceFormat) {
         guard settings.isSourceEnabled(detection.player) else { return }
         detections[detection.player] = detection
-        refreshOutputActivity(reason: "\(detection.player.displayName) 检测到新曲目", forceApply: true)
+        arbitrate(reason: "\(detection.player.displayName) 检测到新曲目", forceApply: true)
+    }
+
+    private func handleDevices(_ updated: [AudioOutputDevice]) {
+        let isFirstReport = devices.isEmpty
+        let previousDefault = devices.first(where: \.isDefault)?.uid
+        devices = updated
+        refreshUI()
+        if isFirstReport {
+            if settings.bitDepthMode.fixedBitDepth != nil { applyCurrentFormat(reason: "启动时应用固定位深") }
+        } else if previousDefault != updated.first(where: \.isDefault)?.uid {
+            applyCurrentFormat(reason: "默认输出设备已变化")
+        }
     }
 
     private func choosePreferredDetection() {
@@ -139,42 +136,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
         )
     }
 
-    private func startActivityPolling() {
-        guard activityTimer == nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now(), repeating: 0.6, leeway: .milliseconds(100))
-        timer.setEventHandler { [weak self] in self?.refreshOutputActivity(reason: "播放器输出状态变化") }
-        activityTimer = timer
-        timer.resume()
+    /// Points the output monitor at the enabled players that are running right now.
+    private func updateWatchedPlayers() {
+        watchedPlayers.removeAll()
+        for player in MusicPlayerID.allCases where settings.isSourceEnabled(player) {
+            for pid in RunningPlayers.shared.processIDs(for: player) { watchedPlayers[pid] = player }
+        }
+        outputMonitor.watch(Set(watchedPlayers.keys))
     }
 
-    private func refreshOutputActivity(reason: String, forceApply: Bool = false) {
-        let previousActivity = outputActivity
+    private func handleOutput(of pids: Set<pid_t>) {
+        let audible = Set(pids.compactMap { watchedPlayers[$0] })
+        for player in MusicPlayerID.allCases {
+            let isAudible = audible.contains(player)
+            guard (outputActivity[player] ?? false) != isAudible else { continue }
+            outputActivity[player] = isAudible
+            sources[player]?.setAudible(isAudible)
+        }
+        updatePlaybackActivity(isPlaying: !audible.isEmpty)
+
+        let names = audible.map(\.displayName).sorted().joined(separator: "、")
+        Diagnostics.shared.info("当前实际输出播放器：\(names.isEmpty ? "无" : names)")
+        if audible.count > 1 { Diagnostics.shared.warning("多个播放器同时输出，采用最近更新的采样率数据") }
+        arbitrate(reason: "播放器输出状态变化")
+    }
+
+    /// App Nap would stretch the detection timers to several seconds, so opt out — but only while
+    /// something is playing. The Mac itself may still sleep.
+    private func updatePlaybackActivity(isPlaying: Bool) {
+        if isPlaying, playbackActivity == nil {
+            playbackActivity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep,
+                reason: "跟随正在播放的曲目切换采样率"
+            )
+        } else if !isPlaying, let activity = playbackActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            playbackActivity = nil
+        }
+    }
+
+    private func arbitrate(reason: String, forceApply: Bool = false) {
         let previousPlayer = activeDetection?.player
-        var refreshed: [MusicPlayerID: Bool] = [:]
-        for player in MusicPlayerID.allCases where settings.isSourceEnabled(player) {
-            refreshed[player] = sources[player]?.activityProcessIDs.contains {
-                audio.processOutputActivity($0) == true
-            } == true
-        }
-        outputActivity = refreshed
         choosePreferredDetection()
-
-        if refreshed != previousActivity {
-            let audible = refreshed.filter(\.value).keys.map(\.displayName).sorted().joined(separator: "、")
-            Diagnostics.shared.info("当前实际输出播放器：\(audible.isEmpty ? "无" : audible)")
-        }
-        if refreshed.values.filter({ $0 }).count > 1 {
-            Diagnostics.shared.warning("多个播放器同时输出，采用最近更新的采样率数据")
-        }
-
-        let playerChanged = previousPlayer != activeDetection?.player
-        if playerChanged || forceApply {
-            refreshUI()
-            if activeDetection != nil {
-                applyCurrentFormat(reason: reason)
-            }
-        }
+        guard forceApply || previousPlayer != activeDetection?.player else { return }
+        // The switch goes out first; redrawing can wait.
+        if activeDetection != nil { applyCurrentFormat(reason: reason) }
+        refreshUI()
     }
 
     private func installTerminationHandlers() {
@@ -188,35 +195,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
     }
 
     private func refreshUI() {
-        guard Thread.isMainThread else {
-            DispatchQueue.main.async { self.refreshUI() }
-            return
+        if activeDetection == nil, !switching, settings.bitDepthMode.fixedBitDepth == nil { sync = .idle }
+        updateStatusItem()
+        if panel.isVisible { updateModel() }
+    }
+
+    /// Fills in everything the panel shows. Skipped while the panel is closed.
+    private func updateModel() {
+        func set<Value: Equatable>(_ keyPath: ReferenceWritableKeyPath<PanelModel, Value>, _ value: Value) {
+            if model[keyPath: keyPath] != value { model[keyPath: keyPath] = value }
         }
-        model.players = MusicPlayerID.allCases.map { player in
+        set(\.players, MusicPlayerID.allCases.map { player in
             PlayerRowState(
                 player: player,
                 phase: phase(for: player),
                 isEnabled: settings.isSourceEnabled(player),
-                isInstalled: player.applicationURL != nil,
+                isInstalled: player.isInstalled,
                 isActive: activeDetection?.player == player
             )
-        }
-        if model.activeDetection != activeDetection { model.activeDetection = activeDetection }
-        if model.devices != devices { model.devices = devices }
-        let selected = selectedDevice
-        if model.selectedDevice != selected { model.selectedDevice = selected }
-        model.followsSystemDefault = settings.selectedDeviceUID == nil
-        model.autoSwitch = settings.autoSwitch
-        model.bitDepthMode = settings.bitDepthMode
+        })
+        set(\.activeDetection, activeDetection)
+        set(\.devices, devices)
+        set(\.selectedDevice, selectedDevice)
+        set(\.followsSystemDefault, settings.selectedDeviceUID == nil)
+        set(\.autoSwitch, settings.autoSwitch)
+        set(\.bitDepthMode, settings.bitDepthMode)
+        set(\.menuBarStyle, settings.menuBarStyle)
+        set(\.sync, sync)
+    }
+
+    /// Facts only other processes can answer; read when the panel opens and after they are changed.
+    private func updateSystemState() {
+        MusicPlayerID.refreshInstallations()
         model.launchAtLogin = launchAtLoginEnabled
         model.launchAtLoginAvailable = Bundle.main.bundleURL.pathExtension.lowercased() == "app"
-        model.menuBarStyle = settings.menuBarStyle
-        let granted = NeteaseCacheAccess.shared.grantedPath
-        if model.neteaseGrantedPath != granted { model.neteaseGrantedPath = granted }
-        if activeDetection == nil, !switching, settings.bitDepthMode.fixedBitDepth == nil {
-            model.sync = .idle
-        }
-        updateStatusButton()
+        model.neteaseGrantedPath = NeteaseCacheAccess.shared.grantedPath
     }
 
     private var selectedDevice: AudioOutputDevice? {
@@ -257,46 +270,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
         return parts.joined(separator: " · ")
     }
 
-    private func updateStatusButton() {
+    private func updateStatusItem() {
         guard let button = statusItem.button else { return }
         let phase: StatusItemRenderer.Phase
         if activeDetection == nil { phase = .idle }
         else if switching { phase = .switching }
         else { phase = .playing }
-        button.image = StatusItemRenderer.image(style: settings.menuBarStyle, phase: phase, format: activeDetection?.format)
-        button.title = ""
-        button.imagePosition = .imageOnly
-        let rate = activeDetection.map { SourceAudioFormat.formatRate($0.format.sampleRate) } ?? "等待播放"
-        button.setAccessibilityLabel("MusicRateSwitcher，\(rate)")
+        let key = StatusItemRenderer.Key(style: settings.menuBarStyle, phase: phase, format: activeDetection?.format)
+        if key != statusImageKey {
+            statusImageKey = key
+            button.image = StatusItemRenderer.image(for: key)
+            let rate = activeDetection.map { SourceAudioFormat.formatRate($0.format.sampleRate) } ?? "等待播放"
+            button.setAccessibilityLabel("MusicRateSwitcher，\(rate)")
+        }
         let sourceSummary = MusicPlayerID.allCases.map(sourceTitle).joined(separator: "\n")
-        button.toolTip = "\(sourceSummary)\n\(outputTitle)"
+        let toolTip = "\(sourceSummary)\n\(outputTitle)"
+        if button.toolTip != toolTip { button.toolTip = toolTip }
     }
 
-    // MARK: - Popover
+    // MARK: - Panel
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
         let event = NSApp.currentEvent
         if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
-            popover.performClose(nil)
+            panel.close()
             statusItem.menu = contextMenu()
             statusItem.button?.performClick(nil)
             statusItem.menu = nil
             return
         }
-        if popover.isShown {
-            popover.performClose(nil)
-        } else {
-            showPanel()
-        }
+        if panel.isVisible { panel.close() } else { showPanel() }
     }
 
     private func showPanel() {
         guard let button = statusItem.button else { return }
-        devices = audio.outputDevices()
-        refreshUI()
-        NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
+        updateSystemState()
+        updateModel()
+        panel.show(below: button)
+        // Pick up changes made elsewhere, such as in Audio MIDI Setup, without holding up the panel.
+        audio.refresh()
+        DispatchQueue.global(qos: .utility).async { RunningPlayers.shared.rescan() }
     }
 
     private func contextMenu() -> NSMenu {
@@ -341,47 +354,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
         }
         switching = true
         pendingApply = false
-        model.sync = .switching(sourceRate)
-        refreshUI()
+        sync = .switching(sourceRate)
         audio.switchFormat(
             sourceRate: sourceRate,
             targetBitDepth: targetBitDepth,
             deviceUID: settings.selectedDeviceUID
         ) { [weak self] result in
-            guard let self else { return }
-            self.switching = false
-            let appliedRate: Double
-            var bitDepthError: String?
-            switch result {
-            case .unchanged(_, let rate, _), .changed(_, let rate, _):
-                appliedRate = rate
-            case .bitDepthFailed(_, let rate, _, let message):
-                appliedRate = rate
-                bitDepthError = message
-            case .failed(let message):
-                self.model.sync = .failed(message)
-                Diagnostics.shared.error("\(reason)：\(message)")
-                self.devices = self.audio.outputDevices()
-                self.refreshUI()
-                if self.pendingApply { self.applyCurrentFormat(reason: "处理切换期间收到的新状态") }
-                return
-            }
-
-            if let bitDepthError {
-                let fallbackNote = abs(appliedRate - sourceRate) < 0.5
-                    ? ""
-                    : "采样率已回退到 \(SourceAudioFormat.formatRate(appliedRate))；"
-                self.model.sync = .bitDepthMismatch(rate: appliedRate, message: fallbackNote + bitDepthError)
-                Diagnostics.shared.warning("\(reason)：\(bitDepthError)")
-            } else if abs(sourceRate - appliedRate) < 0.5 {
-                self.model.sync = .matched(appliedRate)
-            } else {
-                self.model.sync = .fallback(requested: sourceRate, applied: appliedRate)
-            }
-            self.devices = self.audio.outputDevices()
-            self.refreshUI()
-            if self.pendingApply { self.applyCurrentFormat(reason: "处理切换期间收到的新状态") }
+            self?.finishSwitch(result, sourceRate: sourceRate, reason: reason)
         }
+        refreshUI()
+    }
+
+    private func finishSwitch(_ result: OutputFormatSwitchResult, sourceRate: Double, reason: String) {
+        switching = false
+        switch result {
+        case .unchanged(let device, let rate, _), .changed(let device, let rate, _):
+            replace(device)
+            sync = abs(sourceRate - rate) < 0.5 ? .matched(rate) : .fallback(requested: sourceRate, applied: rate)
+        case .bitDepthFailed(let device, let rate, _, let message):
+            replace(device)
+            let fallbackNote = abs(rate - sourceRate) < 0.5
+                ? ""
+                : "采样率已回退到 \(SourceAudioFormat.formatRate(rate))；"
+            sync = .bitDepthMismatch(rate: rate, message: fallbackNote + message)
+            Diagnostics.shared.warning("\(reason)：\(message)")
+        case .failed(let message):
+            sync = .failed(message)
+            Diagnostics.shared.error("\(reason)：\(message)")
+            audio.refresh()
+        }
+        if pendingApply {
+            applyCurrentFormat(reason: "处理切换期间收到的新状态")
+        } else {
+            refreshUI()
+        }
+    }
+
+    /// The switch already reports the device's new state, so there is no need to query every device.
+    private func replace(_ device: AudioOutputDevice) {
+        if let index = devices.firstIndex(where: { $0.id == device.id }) { devices[index] = device }
     }
 
     // MARK: - PanelActions
@@ -398,12 +409,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
         settings.setSourceEnabled(enabled, player: player)
         if enabled {
             source.start()
+            if !audio.supportsProcessOutputActivity { source.setAudible(true) }
         } else {
             source.stop()
             sourceStates[player] = .appNotRunning
             detections[player] = nil
+            outputActivity[player] = nil
             if activeDetection?.player == player { choosePreferredDetection() }
         }
+        updateWatchedPlayers()
         Diagnostics.shared.info("\(player.displayName) 数据源=\(enabled)")
         refreshUI()
         if enabled { source.refreshNow() }
@@ -437,7 +451,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
 
     func openPlayer(_ player: MusicPlayerID) {
         guard let url = player.applicationURL else { return }
-        popover.performClose(nil)
+        panel.close()
         NSWorkspace.shared.openApplication(at: url, configuration: .init())
     }
 
@@ -446,7 +460,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
     /// one run and the Files & Folders switch does not persist, so the file
     /// picker grant is what we store (as a security-scoped bookmark).
     func openNeteaseCachePicker() {
-        popover.performClose(nil)
+        panel.close()
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -462,7 +476,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
 
         let stored = NeteaseCacheAccess.shared.grant(url)
         Diagnostics.shared.info("已授权网易云缓存目录：\(url.path)（bookmark=\(stored ? "已保存" : "未保存")）")
-        refreshUI()
+        model.neteaseGrantedPath = NeteaseCacheAccess.shared.grantedPath
         sources[.neteaseMusic]?.refreshNow()
         verifyNeteaseAccess(at: url, stored: stored)
     }
@@ -495,7 +509,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
     }
 
     func openFullDiskAccessSettings() {
-        popover.performClose(nil)
+        panel.close()
         NSWorkspace.shared.open(Self.fullDiskAccessSettingsURL)
     }
 
@@ -510,7 +524,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
         URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
 
     func openAudioMIDISetup() {
-        popover.performClose(nil)
+        panel.close()
         let url = URL(fileURLWithPath: "/System/Applications/Utilities/Audio MIDI Setup.app")
         NSWorkspace.shared.openApplication(at: url, configuration: .init())
     }
@@ -524,7 +538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
             Diagnostics.shared.error("登录启动设置失败：\(error.localizedDescription)")
             showAlert(title: "无法更改登录启动", message: error.localizedDescription)
         }
-        refreshUI()
+        model.launchAtLogin = launchAtLoginEnabled
     }
 
     private var launchAtLoginEnabled: Bool {
@@ -533,7 +547,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
     }
 
     func showDiagnostics() {
-        popover.performClose(nil)
+        panel.close()
         let sourceText = MusicPlayerID.allCases.map { sourceTitle(for: $0) }.joined(separator: "\n")
         let deviceText = devices.map { device -> String in
             var format = SourceAudioFormat.formatRate(device.sampleRate)
@@ -562,7 +576,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
     }
 
     func openLog() {
-        popover.performClose(nil)
+        panel.close()
         NSWorkspace.shared.open(Diagnostics.shared.logURL)
     }
 
@@ -572,7 +586,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PanelActions {
     }
 
     func showAbout() {
-        popover.performClose(nil)
+        panel.close()
         windows.showAbout(firstLaunch: false)
     }
 

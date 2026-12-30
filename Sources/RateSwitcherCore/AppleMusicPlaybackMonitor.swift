@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 
 public final class AppleMusicPlaybackMonitor: SampleRateSource {
@@ -8,10 +7,16 @@ public final class AppleMusicPlaybackMonitor: SampleRateSource {
     public var onStateChanged: ((SampleRateSourceState) -> Void)?
     public var onFormatChanged: ((DetectedSourceFormat) -> Void)?
 
-    private static let predicate = #"process == "Music" AND (category == "ampplay" OR subsystem == "com.apple.coreaudio")"#
+    /// Matches exactly the messages `AppleMusicLogParser` understands. Music logs a great deal more
+    /// under these categories at debug level; filtering here keeps it from being serialised at all.
+    private static let predicate = #"""
+    process == "Music" AND ((category == "ampplay" OR subsystem == "com.apple.coreaudio") \#
+    AND (eventMessage CONTAINS "play> cm>>" OR eventMessage CONTAINS "audioCapabilities:" \#
+    OR (eventMessage CONTAINS "ACAppleLosslessDecoder.cpp" AND eventMessage CONTAINS "Input format:")))
+    """#
 
     private let queue = DispatchQueue(label: "io.github.music-rate-switcher.apple-music", qos: .userInitiated)
-    private var timer: DispatchSourceTimer?
+    private var observer: UUID?
     private var logProcess: Process?
     private var streamBuffer = Data()
     private var runningPID: pid_t?
@@ -26,13 +31,12 @@ public final class AppleMusicPlaybackMonitor: SampleRateSource {
 
     public func start() {
         queue.async {
-            guard self.timer == nil else { return }
+            guard self.observer == nil else { return }
             self.intentionallyStopping = false
-            let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now(), repeating: 1.0, leeway: .milliseconds(150))
-            timer.setEventHandler { [weak self] in self?.checkApplicationState() }
-            self.timer = timer
-            timer.resume()
+            self.observer = RunningPlayers.shared.observe { [weak self, queue = self.queue] player in
+                guard player == .appleMusic else { return }
+                queue.async { self?.checkApplicationState() }
+            }
             self.checkApplicationState()
             Diagnostics.shared.info("Apple Music 日志监视器已启动")
         }
@@ -41,26 +45,25 @@ public final class AppleMusicPlaybackMonitor: SampleRateSource {
     public func stop() {
         queue.sync {
             intentionallyStopping = true
-            timer?.setEventHandler {}
-            timer?.cancel()
-            timer = nil
+            if let observer { RunningPlayers.shared.removeObserver(observer) }
+            observer = nil
             stopLogProcess()
             runningPID = nil
-            streamBuffer.removeAll(keepingCapacity: false)
+            lastDetection = nil
         }
     }
 
     public func refreshNow() {
         queue.async {
+            guard self.observer != nil else { return }
             self.stopLogProcess()
             self.checkApplicationState(forceRecentLookup: true)
         }
     }
 
     private func checkApplicationState(forceRecentLookup: Bool = false) {
-        let app = NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleIdentifier)
-            .first(where: { !$0.isTerminated })
-        guard let app else {
+        guard observer != nil else { return }
+        guard let pid = activityProcessIDs.first else {
             if runningPID != nil { Diagnostics.shared.info("Apple Music 已退出") }
             runningPID = nil
             lastDetection = nil
@@ -69,12 +72,12 @@ public final class AppleMusicPlaybackMonitor: SampleRateSource {
             return
         }
 
-        let changedProcess = runningPID != app.processIdentifier
+        let changedProcess = runningPID != pid
         if changedProcess {
-            runningPID = app.processIdentifier
+            runningPID = pid
             lastDetection = nil
             playbackGeneration += 1
-            Diagnostics.shared.info("检测到 Apple Music 进程 PID=\(app.processIdentifier)")
+            Diagnostics.shared.info("检测到 Apple Music 进程 PID=\(pid)")
         }
         if logProcess == nil { spawnLogStream() }
         if changedProcess || forceRecentLookup { readRecentLogs() }
@@ -94,11 +97,13 @@ public final class AppleMusicPlaybackMonitor: SampleRateSource {
         process.standardError = stderr
         stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty else { return }
+            // End of file is reported forever; stop listening or this handler spins.
+            guard !data.isEmpty else { return handle.readabilityHandler = nil }
             self?.queue.async { self?.consume(data) }
         }
         stderr.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
+            guard !data.isEmpty else { return handle.readabilityHandler = nil }
             if let text = String(data: data, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Diagnostics.shared.warning("Apple Music 日志进程：\(text.trimmingCharacters(in: .whitespacesAndNewlines))")
             }
@@ -159,11 +164,12 @@ public final class AppleMusicPlaybackMonitor: SampleRateSource {
 
     private func consume(_ data: Data) {
         streamBuffer.append(data)
-        while let newline = streamBuffer.firstIndex(of: 0x0a) {
-            let line = streamBuffer.prefix(upTo: newline)
-            streamBuffer.removeSubrange(...newline)
-            processJSONLine(Data(line))
+        var start = streamBuffer.startIndex
+        while let newline = streamBuffer[start...].firstIndex(of: 0x0a) {
+            processJSONLine(streamBuffer[start..<newline])
+            start = newline + 1
         }
+        streamBuffer = Data(streamBuffer[start...])
     }
 
     private func consumeRecent(_ data: Data) {
@@ -185,6 +191,9 @@ public final class AppleMusicPlaybackMonitor: SampleRateSource {
         guard let message = eventMessage(from: data), let observation = AppleMusicLogParser.parse(message: message) else { return }
         if observation.confidence == .activePlayback {
             playbackGeneration += 1
+            accept(observation)
+        } else if lastDetection == nil {
+            // Nothing is playing yet, so this decoder cannot belong to a preloaded next track.
             accept(observation)
         } else {
             let generation = playbackGeneration

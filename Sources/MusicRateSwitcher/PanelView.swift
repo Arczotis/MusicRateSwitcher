@@ -2,20 +2,6 @@ import AppKit
 import RateSwitcherCore
 import SwiftUI
 
-// MARK: - Palette
-
-enum Palette {
-    static let navy = Color(red: 0.035, green: 0.067, blue: 0.17)
-    static let deepBlue = Color(red: 0.08, green: 0.17, blue: 0.43)
-    static let electric = Color(red: 0.22, green: 0.47, blue: 1.0)
-    static let cyan = Color(red: 0.26, green: 0.83, blue: 1.0)
-    static let success = Color(red: 0.2, green: 0.82, blue: 0.5)
-    static let warning = Color(red: 1.0, green: 0.68, blue: 0.2)
-    static let danger = Color(red: 1.0, green: 0.36, blue: 0.36)
-
-    static let brandGradient = LinearGradient(colors: [electric, cyan], startPoint: .leading, endPoint: .trailing)
-}
-
 /// Boolean view state. Plain `@State` is a macro in recent SDKs and the
 /// Command Line Tools ship without the SwiftUI macro plugin, so view-local
 /// flags live in a tiny observable object instead.
@@ -27,494 +13,456 @@ final class Flag: ObservableObject {
 
 struct PanelView: View {
     @ObservedObject var model: PanelModel
+    var onHeightChange: (CGFloat) -> Void = { _ in }
     static let width: CGFloat = 360
 
-    var body: some View {
-        VStack(spacing: 14) {
-            HeaderView(model: model)
-            NowPlayingCard(model: model)
-            PlayersSection(model: model)
-            OutputSection(model: model)
-            PreferencesSection(model: model)
-            FooterView(model: model)
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 14)
-        .padding(.bottom, 10)
-        .frame(width: Self.width)
-    }
-}
-
-// MARK: - Header
-
-private struct HeaderView: View {
-    @ObservedObject var model: PanelModel
+    /// Follows the source while something plays and rests on neutral otherwise.
+    private var hue: Spectrum { .rate(model.activeDetection?.format.sampleRate) }
 
     var body: some View {
-        HStack(spacing: 10) {
-            BrandMark(size: 30)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("MusicRateSwitcher")
-                    .font(.system(size: 13.5, weight: .semibold))
-                Text(subtitle)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+        VStack(spacing: 0) {
+            Stage(model: model, hue: hue)
+            VStack(spacing: 10) {
+                PlayersCard(model: model, hue: hue)
+                OutputCard(model: model, hue: hue)
+                PreferencesCard(model: model, hue: hue)
+                FooterView(model: model)
             }
-            Spacer(minLength: 8)
-            Toggle("", isOn: Binding(
-                get: { model.autoSwitch },
-                set: { model.actions?.setAutomatic($0) }
-            ))
-            .toggleStyle(BrandSwitchStyle(large: true))
-            .help("自动匹配采样率与位深")
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
+            .background(alignment: .top) { Spill(hue: hue, lit: model.activeDetection != nil) }
         }
+        .frame(width: Self.width)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(GeometryReader { proxy in
+            Color.clear.preference(key: HeightKey.self, value: proxy.size.height)
+        })
+        .onPreferenceChange(HeightKey.self, perform: onHeightChange)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .animation(.retune, value: hue)
     }
 
-    private var subtitle: String {
-        guard model.autoSwitch else { return "自动匹配已暂停" }
-        if let fixed = model.bitDepthMode.fixedBitDepth {
-            return "位深固定 \(fixed)-bit · 采样率跟随音乐"
-        }
-        return "自动匹配采样率与位深"
+    private struct HeightKey: PreferenceKey {
+        static let defaultValue: CGFloat = 0
+        static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
     }
 }
 
-struct BrandMark: View {
-    var size: CGFloat
+/// Light from the stage falling onto the controls below, so the two halves read as one object.
+private struct Spill: View {
+    let hue: Spectrum
+    let lit: Bool
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
-                .fill(LinearGradient(colors: [Palette.deepBlue, Palette.navy], startPoint: .top, endPoint: .bottom))
-            RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
-            WaveGlyph(heights: [0.32, 0.62, 1.0, 0.7, 0.4], barWidth: size * 0.075)
-                .fill(Palette.brandGradient)
-                .frame(width: size * 0.5, height: size * 0.5)
-        }
-        .frame(width: size, height: size)
-        .shadow(color: Palette.electric.opacity(0.35), radius: 4, y: 1)
-    }
-}
-
-/// Rounded vertical bars, centred vertically — the app's waveform motif.
-struct WaveGlyph: Shape {
-    var heights: [CGFloat]
-    var barWidth: CGFloat
-
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        guard heights.count > 1 else { return path }
-        let gap = (rect.width - barWidth * CGFloat(heights.count)) / CGFloat(heights.count - 1)
-        for (index, fraction) in heights.enumerated() {
-            let height = max(barWidth, rect.height * fraction)
-            let bar = CGRect(
-                x: rect.minX + CGFloat(index) * (barWidth + gap),
-                y: rect.midY - height / 2,
-                width: barWidth,
-                height: height
+        ZStack(alignment: .top) {
+            if colorScheme == .dark { Palette.stage.opacity(0.55) }
+            RadialGradient(
+                colors: [hue.color.opacity(lit ? (colorScheme == .dark ? 0.26 : 0.3) : 0), .clear],
+                center: .top,
+                startRadius: 0,
+                endRadius: 260
             )
-            path.addRoundedRect(in: bar, cornerSize: CGSize(width: barWidth / 2, height: barWidth / 2))
+            .frame(height: 260)
         }
-        return path
     }
 }
 
-// MARK: - Now playing
+// MARK: - Stage
 
-private struct NowPlayingCard: View {
+/// The instrument display: source rate, waveform, what the output is doing, and the rate scale.
+private struct Stage: View {
     @ObservedObject var model: PanelModel
+    let hue: Spectrum
 
-    private var detection: DetectedSourceFormat? { model.activeDetection }
+    private var format: SourceAudioFormat? { model.activeDetection?.format }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 7) {
-                if let detection {
-                    PlayerIcon(player: detection.player, size: 18)
-                    Text(detection.player.displayName)
-                        .font(.system(size: 12, weight: .semibold))
-                    LiveBars(color: Palette.cyan)
-                        .frame(width: 12, height: 10)
-                } else {
-                    Image(systemName: "pause.circle")
-                        .font(.system(size: 13, weight: .medium))
-                    Text("等待播放")
-                        .font(.system(size: 12, weight: .semibold))
-                }
-                Spacer(minLength: 6)
-                SyncBadge(
-                    sync: model.sync,
-                    automatic: model.autoSwitch,
-                    hasSource: detection != nil,
-                    fixedBitDepth: model.bitDepthMode.fixedBitDepth
+            header
+            Readout(format: format, outputRate: model.selectedDevice?.sampleRate, hue: hue)
+                .padding(.top, 74)
+            OutputStatus(model: model)
+                .padding(.top, 6)
+            if let device = model.selectedDevice, !device.supportedRates.isEmpty {
+                RateScale(
+                    rates: device.supportedRates,
+                    current: device.sampleRate,
+                    source: format?.sampleRate
                 )
+                .padding(.top, 16)
             }
-            .foregroundStyle(Color.white.opacity(0.92))
-
-            HStack(alignment: .firstTextBaseline, spacing: 5) {
-                Text(detection.map { SourceAudioFormat.rateNumber($0.format.sampleRate) } ?? "--")
-                    .font(.system(size: 46, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(
-                        detection == nil
-                            ? AnyShapeStyle(Color.white.opacity(0.35))
-                            : AnyShapeStyle(LinearGradient(colors: [.white, Palette.cyan], startPoint: .top, endPoint: .bottom))
-                    )
-                Text("kHz")
-                    .font(.system(size: 16, weight: .medium, design: .rounded))
-                    .foregroundStyle(Color.white.opacity(0.6))
-                Spacer()
-                if let detection {
-                    QualityTag(text: detection.format.qualityLabel)
-                }
-            }
-            .padding(.top, 6)
-
-            Text(formatLine)
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(Color.white.opacity(0.62))
-                .lineLimit(1)
-                .padding(.top, -2)
-
-            SignalPath(model: model)
-                .padding(.top, 14)
         }
-        .padding(14)
-        .background(CardBackground(active: detection != nil))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.1), lineWidth: 0.75)
-        )
-        .shadow(color: Palette.navy.opacity(0.35), radius: 10, y: 4)
+        .padding(.horizontal, 18)
+        .padding(.top, 14)
+        .padding(.bottom, 13)
+        .background(alignment: .top) {
+            SampleField(rate: format?.sampleRate, hue: hue)
+                .frame(height: 104)
+                .padding(.top, 42)
+        }
+        .background(StageBackground(hue: hue, lit: format != nil))
+        .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
     }
 
-    private var formatLine: String {
-        guard let format = detection?.format else { return "在任一受支持的播放器中开始播放" }
-        var parts: [String] = []
-        if let bitDepth = format.bitDepth { parts.append("\(bitDepth)-bit") }
-        parts.append(format.codec)
-        if let channels = format.channelDescription { parts.append(channels) }
-        return parts.joined(separator: " · ")
-    }
-}
-
-private struct CardBackground: View {
-    let active: Bool
-
-    var body: some View {
-        ZStack {
-            LinearGradient(colors: [Palette.navy, Palette.deepBlue], startPoint: .topLeading, endPoint: .bottomTrailing)
-            RadialGradient(
-                colors: [Palette.electric.opacity(0.45), .clear],
-                center: .init(x: 0.95, y: 0.15),
-                startRadius: 0,
-                endRadius: 180
-            )
-            WaveGlyph(
-                heights: (0..<26).map { index in
-                    let x = Double(index) / 25
-                    let envelope = exp(-pow((x - 0.62) * 3.2, 2)) * (0.65 + 0.35 * sin(Double(index) * 1.7))
-                    return CGFloat(active ? 0.12 + 0.88 * envelope : 0.06 + 0.16 * envelope)
-                },
-                barWidth: 2.4
-            )
-            .fill(LinearGradient(colors: [Palette.electric, Palette.cyan], startPoint: .leading, endPoint: .trailing))
-            .opacity(active ? 0.22 : 0.16)
-            .frame(width: 190, height: 70)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-            .padding(.top, 34)
-            .padding(.trailing, 10)
-        }
-    }
-}
-
-private struct QualityTag: View {
-    let text: String
-
-    var body: some View {
-        Text(text)
-            .font(.system(size: 10, weight: .bold))
-            .tracking(0.3)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .foregroundStyle(text == "Hi-Res" ? Color(red: 1, green: 0.84, blue: 0.45) : Color.white.opacity(0.8))
-            .background(
-                Capsule().strokeBorder(
-                    text == "Hi-Res" ? Color(red: 1, green: 0.8, blue: 0.4).opacity(0.7) : Color.white.opacity(0.3),
-                    lineWidth: 1
-                )
-            )
-    }
-}
-
-private struct SyncBadge: View {
-    let sync: SyncState
-    let automatic: Bool
-    let hasSource: Bool
-    let fixedBitDepth: Int?
-
-    private var hasTarget: Bool { hasSource || fixedBitDepth != nil }
-
-    var body: some View {
-        HStack(spacing: 4) {
-            if case .switching = sync {
-                ProgressView().controlSize(.mini).scaleEffect(0.7).frame(width: 10, height: 10)
+    private var header: some View {
+        HStack(spacing: 8) {
+            if let player = model.activeDetection?.player {
+                PlayerIcon(player: player, size: 22)
+                Text(player.displayName).font(.system(size: 13, weight: .semibold))
+                LiveBars(hue: hue).frame(width: 13, height: 11)
             } else {
-                Image(systemName: symbol).font(.system(size: 9.5, weight: .bold))
+                Text("等待播放")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.7))
+                    .frame(height: 22)
             }
-            Text(title).font(.system(size: 10.5, weight: .semibold))
+            Spacer(minLength: 8)
+            Text(model.autoSwitch ? "自动匹配" : "已暂停")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.white.opacity(0.6))
+            Toggle("自动匹配采样率与位深", isOn: Binding(
+                get: { model.autoSwitch },
+                set: { model.actions?.setAutomatic($0) }
+            ))
+            .toggleStyle(HueSwitchStyle(hue: hue))
+            .help("自动匹配采样率与位深")
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3.5)
-        .foregroundStyle(color)
-        .background(Capsule().fill(color.opacity(0.16)))
-        .overlay(Capsule().strokeBorder(color.opacity(0.28), lineWidth: 0.5))
-        .help(helpText)
+    }
+}
+
+private struct Readout: View {
+    let format: SourceAudioFormat?
+    let outputRate: Double?
+    let hue: Spectrum
+
+    private var rate: Double? { format?.sampleRate ?? outputRate }
+
+    var body: some View {
+        HStack(alignment: .lastTextBaseline, spacing: 6) {
+            RollingNumber(value: rate)
+                .foregroundStyle(format == nil ? AnyShapeStyle(.white.opacity(0.5)) : AnyShapeStyle(
+                    LinearGradient(colors: [.white, hue.color], startPoint: .init(x: 0.5, y: 0.35), endPoint: .bottom)
+                ))
+                .shadow(color: hue.color.opacity(format == nil ? 0 : 0.55), radius: 18)
+            Text("kHz")
+                .font(.system(size: 19, weight: .light))
+                .foregroundStyle(.white.opacity(0.65))
+            Spacer(minLength: 10)
+            VStack(alignment: .trailing, spacing: 2) {
+                if let format {
+                    Text(format.qualityLabel)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(hue.color)
+                    Text(specification(of: format))
+                        .font(.system(size: 12))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.75))
+                } else {
+                    Text("当前输出")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+            }
+            .lineLimit(1)
+        }
+        .frame(height: 76, alignment: .bottom)
+        .accessibilityElement(children: .combine)
     }
 
-    private var title: String {
-        if !automatic { return "手动模式" }
-        guard hasTarget else { return "待机" }
-        switch sync {
-        case .idle: return "待机"
-        case .switching: return "正在切换"
+    private func specification(of format: SourceAudioFormat) -> String {
+        [format.bitDepth.map { "\($0)-bit" }, format.codec, format.channels == 2 ? nil : format.channelDescription]
+            .compactMap { $0 }
+            .joined(separator: "  ")
+    }
+}
+
+/// Digits roll to their new value where the system supports it.
+private struct RollingNumber: View {
+    let value: Double?
+
+    var body: some View {
+        let text = Text(value.map(SourceAudioFormat.rateNumber) ?? "—")
+            .font(.system(size: 84, weight: .light).width(.condensed))
+            .monospacedDigit()
+            .lineLimit(1)
+        if #available(macOS 14.0, *) {
+            text.contentTransition(.numericText(value: value ?? 0)).animation(.retune, value: value)
+        } else {
+            text
+        }
+    }
+}
+
+/// One sentence saying what the output device is doing about the source.
+private struct OutputStatus: View {
+    @ObservedObject var model: PanelModel
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: symbol)
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundStyle(tint)
+                .frame(width: 13)
+            Text(sentence)
+                .font(.system(size: 12))
+                .monospacedDigit()
+                .foregroundStyle(.white.opacity(0.85))
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, minHeight: 16, alignment: .leading)
+    }
+
+    private var hasTarget: Bool { model.activeDetection != nil || model.bitDepthMode.fixedBitDepth != nil }
+
+    private var output: String {
+        guard let device = model.selectedDevice else { return "没有输出设备" }
+        let rate = SourceAudioFormat.formatRate(device.sampleRate)
+        return device.bitDepth.map { "\(rate) / \($0)-bit" } ?? rate
+    }
+
+    private var sentence: String {
+        guard model.selectedDevice != nil else { return "没有可用的输出设备" }
+        guard model.autoSwitch else { return "输出保持在 \(output)" }
+        guard hasTarget else { return "开始播放后自动匹配" }
+        switch model.sync {
+        case .idle: return "输出保持在 \(output)"
+        case .switching(let rate): return "正在切换到 \(SourceAudioFormat.formatRate(rate))"
         case .matched:
-            if !hasSource, let fixedBitDepth { return "固定 \(fixedBitDepth)-bit" }
-            return "已匹配"
-        case .fallback(_, let applied): return "回退 \(SourceAudioFormat.formatRate(applied))"
-        case .bitDepthMismatch: return "位深未生效"
-        case .failed: return "切换失败"
+            return model.activeDetection == nil ? "位深已固定，输出 \(output)" : "输出已匹配 \(output)"
+        case .fallback(let requested, _):
+            return "设备不支持 \(SourceAudioFormat.formatRate(requested))，输出 \(output)"
+        case .bitDepthMismatch(_, let message), .failed(let message): return message
         }
     }
 
     private var symbol: String {
-        if !automatic { return "hand.raised.fill" }
-        guard hasTarget else { return "moon.zzz.fill" }
-        switch sync {
-        case .idle, .switching: return "moon.zzz.fill"
+        guard model.selectedDevice != nil else { return "exclamationmark.triangle.fill" }
+        guard model.autoSwitch else { return "pause.fill" }
+        guard hasTarget else { return "music.note" }
+        switch model.sync {
+        case .idle: return "music.note"
+        case .switching: return "arrow.triangle.2.circlepath"
         case .matched: return "checkmark"
         case .fallback: return "arrow.down.right"
         case .bitDepthMismatch, .failed: return "exclamationmark.triangle.fill"
         }
     }
 
-    private var color: Color {
-        if !automatic { return Color.white.opacity(0.7) }
-        guard hasTarget else { return Color.white.opacity(0.7) }
-        switch sync {
-        case .idle: return Color.white.opacity(0.7)
-        case .switching: return Palette.cyan
-        case .matched: return Palette.success
+    private var tint: Color {
+        guard model.selectedDevice != nil else { return Palette.danger }
+        guard model.autoSwitch, hasTarget else { return .white.opacity(0.6) }
+        switch model.sync {
         case .fallback, .bitDepthMismatch: return Palette.warning
         case .failed: return Palette.danger
-        }
-    }
-
-    private var helpText: String {
-        switch sync {
-        case .failed(let message), .bitDepthMismatch(_, let message): return message
-        case .fallback(let requested, let applied):
-            return "设备不支持 \(SourceAudioFormat.formatRate(requested))，已使用同家族的 \(SourceAudioFormat.formatRate(applied))"
-        default: return ""
+        default: return .white.opacity(0.85)
         }
     }
 }
 
-/// Source → output device, drawn as a tiny signal chain.
-private struct SignalPath: View {
-    @ObservedObject var model: PanelModel
+/// Every rate the device supports, laid out like a tuner dial in the rates' own colours, with a lit
+/// needle on the one in use.
+private struct RateScale: View {
+    let rates: [Double]
+    let current: Double
+    let source: Double?
+
+    private static let maximumCount = 9
 
     var body: some View {
-        HStack(spacing: 8) {
-            Node(
-                symbol: "waveform",
-                title: "源",
-                value: model.activeDetection.map { SourceAudioFormat.formatRate($0.format.sampleRate) } ?? "—"
-            )
-            .fixedSize()
-            Connector(active: model.activeDetection != nil && isMatched)
-            Node(
-                symbol: deviceSymbol(model.selectedDevice?.name ?? ""),
-                title: model.selectedDevice?.name ?? "无输出设备",
-                value: outputValue
-            )
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Color.white.opacity(0.07)))
-    }
-
-    private var outputValue: String {
-        guard let device = model.selectedDevice else { return "—" }
-        let rate = SourceAudioFormat.formatRate(device.sampleRate)
-        return device.bitDepth.map { "\(rate) · \($0)-bit" } ?? rate
-    }
-
-    private var isMatched: Bool {
-        if case .matched = model.sync { return true }
-        if case .fallback = model.sync { return true }
-        return false
-    }
-
-    private struct Node: View {
-        let symbol: String
-        let title: String
-        let value: String
-
-        var body: some View {
-            HStack(spacing: 7) {
-                Image(systemName: symbol)
-                    .font(.system(size: 11, weight: .semibold))
-                    .frame(width: 24, height: 24)
-                    .background(Circle().fill(Color.white.opacity(0.1)))
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(title)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Color.white.opacity(0.6))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Text(value)
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(Color.white.opacity(0.95))
+        let shown = shownRates
+        let index = shown.firstIndex { abs($0 - current) < 0.5 }
+        GeometryReader { proxy in
+            let column = proxy.size.width / CGFloat(max(shown.count, 1))
+            ZStack(alignment: .topLeading) {
+                HStack(spacing: 0) {
+                    ForEach(shown, id: \.self) { rate in
+                        mark(rate, isCurrent: abs(rate - current) < 0.5).frame(width: column)
+                    }
+                }
+                if let index {
+                    Capsule()
+                        .fill(Spectrum.rate(current).color)
+                        .frame(width: max(18, column - 12), height: 3)
+                        .shadow(color: Spectrum.rate(current).color, radius: 6)
+                        .offset(x: CGFloat(index) * column + (column - max(18, column - 12)) / 2)
                 }
             }
+            .animation(.retune, value: current)
         }
+        .frame(height: 22)
     }
 
-    private struct Connector: View {
-        let active: Bool
-
-        var body: some View {
-            HStack(spacing: 0) {
-                Rectangle()
-                    .fill(active ? AnyShapeStyle(Palette.brandGradient) : AnyShapeStyle(Color.white.opacity(0.25)))
-                    .frame(width: 22, height: 1.5)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 8, weight: .heavy))
-                    .foregroundStyle(active ? Palette.cyan : Color.white.opacity(0.3))
-            }
+    private func mark(_ rate: Double, isCurrent: Bool) -> some View {
+        let isWanted = !isCurrent && source.map { abs($0 - rate) < 0.5 } ?? false
+        return VStack(spacing: 5) {
+            Capsule()
+                .fill(Spectrum.rate(rate).color.opacity(0.38))
+                .frame(height: 3)
+                .padding(.horizontal, 6)
+            Text(SourceAudioFormat.rateNumber(rate))
+                .font(.system(size: 10.5, weight: isCurrent ? .semibold : .regular).width(.condensed))
+                .monospacedDigit()
+                .underline(isWanted)
+                .foregroundStyle(.white.opacity(isCurrent ? 1 : isWanted ? 0.85 : 0.5))
+                .lineLimit(1)
+                .fixedSize()
         }
+        .help(isCurrent ? "输出设备当前采样率" : isWanted ? "源采样率（设备当前未使用）" : "设备支持 \(SourceAudioFormat.formatRate(rate))")
+    }
+
+    /// Virtual devices can report a dozen rates; keep the music ones, and always the current one.
+    private var shownRates: [Double] {
+        let all = Array(Set(rates)).sorted()
+        guard all.count > Self.maximumCount else { return all }
+        let isCurrent = { (rate: Double) in abs(rate - current) < 0.5 }
+        var result = Array(all.filter { $0 >= 44_000 || isCurrent($0) }.prefix(Self.maximumCount))
+        if !result.contains(where: isCurrent), let missing = all.first(where: isCurrent) { result[result.count - 1] = missing }
+        return result
     }
 }
 
 // MARK: - Players
 
-private struct PlayersSection: View {
+private struct PlayersCard: View {
     @ObservedObject var model: PanelModel
+    let hue: Spectrum
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            SectionTitle(
-                title: "播放器",
-                trailing: "\(model.players.filter(\.isEnabled).count)/\(model.players.count) 已启用"
-            )
-            VStack(spacing: 2) {
+        VStack(spacing: 8) {
+            HStack(alignment: .top, spacing: 4) {
                 ForEach(model.players) { row in
-                    PlayerRow(row: row, actions: model.actions)
+                    PlayerTile(row: row, hue: hue, actions: model.actions)
                 }
             }
-            .padding(4)
-            .background(SectionBackground())
+            ForEach(model.players) { row in
+                switch row.phase {
+                case .permissionRequired: PermissionNotice(actions: model.actions)
+                case .error(let message): Notice(text: "\(row.player.displayName)：\(message)")
+                default: EmptyView()
+                }
+            }
         }
+        .padding(6)
+        .cardBackground()
     }
 }
 
-private struct PlayerRow: View {
+private struct PlayerTile: View {
     let row: PlayerRowState
+    let hue: Spectrum
     weak var actions: PanelActions?
     @StateObject private var hovering = Flag()
 
     var body: some View {
-        HStack(spacing: 10) {
-            PlayerIcon(player: row.player, size: 26)
-                .saturation(row.isEnabled ? 1 : 0)
-                .opacity(row.isEnabled ? 1 : 0.5)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(row.player.displayName)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(row.isEnabled ? .primary : .secondary)
-                HStack(spacing: 4) {
-                    Circle().fill(statusColor).frame(width: 5, height: 5)
-                    Text(statusText)
-                        .font(isPlaying ? .system(size: 10.5, design: .monospaced) : .system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help(statusText)
+        VStack(spacing: 7) {
+            Button { actions?.openPlayer(row.player) } label: {
+                VStack(spacing: 5) {
+                    PlayerIcon(player: row.player, size: 36)
+                        .saturation(row.isEnabled ? 1 : 0)
+                        .opacity(row.isEnabled && row.isInstalled ? 1 : 0.45)
+                        .shadow(color: row.isActive ? hue.color.opacity(0.7) : .clear, radius: 9)
+                        .scaleEffect(hovering.value && row.isInstalled ? 1.06 : 1)
+                        .animation(.spring(response: 0.3, dampingFraction: 0.7), value: hovering.value)
+                    VStack(spacing: 1) {
+                        Text(row.player.displayName)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(row.isEnabled ? .primary : .secondary)
+                        Text(status)
+                            .font(.system(size: 10.5))
+                            .monospacedDigit()
+                            .foregroundStyle(needsAttention ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                    }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                 }
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
             }
-            Spacer(minLength: 6)
-            if row.phase == .permissionRequired {
-                HStack(spacing: 4) {
-                    MiniButton(title: "选择目录", prominent: true) { actions?.openNeteaseCachePicker() }
-                        .help("选中网易云音乐的 \(NeteaseCacheAccess.cacheFolderName) 缓存目录；授权一次后无需再管权限")
-                    MiniButton(title: "完全磁盘访问", prominent: false) { actions?.openFullDiskAccessSettings() }
-                        .help("打开“系统设置 → 隐私与安全性 → 完全磁盘访问权限”，把 MusicRateSwitcher 加入列表后重新打开 App")
-                }
-            }
-            if row.isActive {
-                LiveBars(color: Palette.electric)
-                    .frame(width: 14, height: 12)
-                    .help("正在输出")
-            }
-            Toggle("", isOn: Binding(
+            .buttonStyle(.plain)
+            .disabled(!row.isInstalled)
+            .onHover { hovering.value = $0 }
+            .help(tip)
+
+            Toggle("\(row.player.displayName) 数据源", isOn: Binding(
                 get: { row.isEnabled },
                 set: { actions?.setPlayer(row.player, enabled: $0) }
             ))
-            .toggleStyle(BrandSwitchStyle())
-            .help(row.isEnabled ? "停用 \(row.player.displayName) 数据源" : "启用 \(row.player.displayName) 数据源")
+            .toggleStyle(HueSwitchStyle(hue: hue, compact: true))
+            .help(row.isEnabled ? "停用 \(row.player.displayName)" : "启用 \(row.player.displayName)")
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        .padding(.top, 9)
+        .padding(.bottom, 9)
+        .frame(maxWidth: .infinity)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(row.isActive ? Palette.electric.opacity(0.1) : Color.primary.opacity(hovering.value && row.isInstalled ? 0.06 : 0))
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(row.isActive ? AnyShapeStyle(hue.color.opacity(0.17)) : AnyShapeStyle(Color.primary.opacity(hovering.value ? 0.05 : 0)))
         )
-        .contentShape(Rectangle())
-        .onHover { hovering.value = $0 }
-        .onTapGesture { if row.isInstalled { actions?.openPlayer(row.player) } }
-        .help(row.isInstalled ? "打开 \(row.player.displayName)" : "未安装 \(row.player.displayName)")
     }
 
-    private var isPlaying: Bool {
-        if case .playing = row.phase { return true }
-        return false
+    private var needsAttention: Bool {
+        switch row.phase {
+        case .permissionRequired, .error: return true
+        default: return false
+        }
     }
 
-    private var statusText: String {
+    private var status: String {
         switch row.phase {
         case .disabled: return "已停用"
         case .notRunning: return row.isInstalled ? "未运行" : "未安装"
         case .waiting: return "等待播放"
-        case .detecting: return "正在识别…"
-        case .playing(let format):
-            var parts = [SourceAudioFormat.formatRate(format.sampleRate)]
-            if let bitDepth = format.bitDepth { parts.append("\(bitDepth)-bit") }
-            parts.append(format.codec)
-            return parts.joined(separator: " · ")
-        case .permissionRequired: return "需要授权读取缓存"
-        case .error(let message): return message
+        case .detecting: return "正在识别"
+        case .playing(let format): return SourceAudioFormat.formatRate(format.sampleRate)
+        case .permissionRequired: return "需要授权"
+        case .error: return "无法识别"
         }
     }
 
-    private var statusColor: Color {
-        if row.isActive { return Palette.success }
-        switch row.phase {
-        case .disabled, .notRunning: return Color.secondary.opacity(0.5)
-        case .waiting, .detecting: return Palette.warning
-        case .playing: return Palette.electric
-        case .permissionRequired: return Palette.warning
-        case .error: return Palette.danger
-        }
+    private var tip: String {
+        guard row.isInstalled else { return "未安装 \(row.player.displayName)" }
+        if case .playing(let format) = row.phase { return "\(format.description)\n点按打开 \(row.player.displayName)" }
+        return "打开 \(row.player.displayName)"
     }
 }
 
-/// Compact capsule action, used by the permission row.
-private struct MiniButton: View {
+private struct PermissionNotice: View {
+    weak var actions: PanelActions?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("网易云音乐的缓存受系统保护。选中 \(NeteaseCacheAccess.cacheFolderName) 目录授权一次，之后无需再管。")
+                .font(.system(size: 11.5))
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                PillButton(title: "选择目录", prominent: true) { actions?.openNeteaseCachePicker() }
+                PillButton(title: "完全磁盘访问", prominent: false) { actions?.openFullDiskAccessSettings() }
+                    .help("选择目录后仍被拒绝时，在系统设置里把 MusicRateSwitcher 加入列表，再重新打开 App")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.orange.opacity(0.13)))
+    }
+}
+
+private struct Notice: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 11.5))
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.orange.opacity(0.13)))
+    }
+}
+
+struct PillButton: View {
     let title: String
     let prominent: Bool
     let action: () -> Void
@@ -523,17 +471,11 @@ private struct MiniButton: View {
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(prominent ? Color.white : Color.primary.opacity(0.85))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(
-                    Capsule().fill(
-                        prominent
-                            ? Palette.warning.opacity(hovering.value ? 0.85 : 1)
-                            : Color.primary.opacity(hovering.value ? 0.2 : 0.1)
-                    )
-                )
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(prominent ? Color(nsColor: .windowBackgroundColor) : Color.primary)
+                .padding(.horizontal, 11)
+                .frame(height: 24)
+                .background(Capsule().fill(Color.primary.opacity(prominent ? (hovering.value ? 0.75 : 0.88) : (hovering.value ? 0.16 : 0.1))))
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -565,312 +507,216 @@ struct PlayerIcon: View {
     }
 }
 
-/// Animated equaliser bars shown next to the player that drives the output.
-struct LiveBars: View {
-    let color: Color
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 20)) { context in
-            let t = context.date.timeIntervalSinceReferenceDate
-            GeometryReader { proxy in
-                HStack(alignment: .bottom, spacing: proxy.size.width * 0.14) {
-                    ForEach(0..<3) { index in
-                        let phase = t * (4.2 + Double(index) * 1.3) + Double(index) * 1.9
-                        let fraction = 0.3 + 0.7 * abs(sin(phase))
-                        RoundedRectangle(cornerRadius: 1)
-                            .fill(color)
-                            .frame(height: proxy.size.height * fraction)
-                    }
-                }
-                .frame(maxHeight: .infinity, alignment: .bottom)
-            }
-        }
-    }
-}
-
 // MARK: - Output
 
-private struct OutputSection: View {
+private struct OutputCard: View {
     @ObservedObject var model: PanelModel
+    let hue: Spectrum
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            SectionTitle(title: "输出设备", trailing: nil)
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    Image(systemName: deviceSymbol(model.selectedDevice?.name ?? ""))
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 28, height: 28)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(LinearGradient(colors: [Palette.electric, Palette.cyan.opacity(0.9)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                        )
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(model.selectedDevice?.name ?? "没有可用的输出设备")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Text(model.followsSystemDefault ? "跟随系统默认输出" : "已固定此设备")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 6)
-                    DeviceMenu(model: model)
+        VStack(spacing: 0) {
+            DeviceMenu(model: model)
+            Divider().padding(.horizontal, 12)
+            SettingRow(title: "输出位深") {
+                SlidingChoice(options: depthOptions, selection: model.bitDepthMode, minimumWidth: 36) { option in
+                    model.actions?.setBitDepthMode(option)
+                } label: { option in
+                    Text(option.fixedBitDepth.map(String.init) ?? "跟随").opacity(isSupported(option) ? 1 : 0.4)
                 }
-
-                if let device = model.selectedDevice, !device.supportedRates.isEmpty {
-                    RateChips(
-                        rates: device.supportedRates,
-                        current: device.sampleRate,
-                        requested: model.activeDetection?.format.sampleRate
-                    )
-                }
+                .help(depthHelp)
             }
-            .padding(10)
-            .background(SectionBackground())
         }
+        .cardBackground()
+    }
+
+    private var depthOptions: [BitDepthMode] {
+        var depths = Set([16, 24, 32])
+        depths.formUnion((model.selectedDevice?.supportedBitDepths ?? []).filter(BitDepthMode.fixedDepthRange.contains))
+        if let fixed = model.bitDepthMode.fixedBitDepth { depths.insert(fixed) }
+        return [.follow] + depths.sorted().map { .fixed($0) }
+    }
+
+    private func isSupported(_ mode: BitDepthMode) -> Bool {
+        guard let depth = mode.fixedBitDepth, let supported = model.selectedDevice?.supportedBitDepths, !supported.isEmpty else { return true }
+        return supported.contains(depth)
+    }
+
+    private var depthHelp: String {
+        var text = "跟随：按源位深设置输出，源位深未知时保持不变。\n固定：换歌只改采样率，不改位深。"
+        if let supported = model.selectedDevice?.supportedBitDepths, !supported.isEmpty {
+            text += "\n当前设备支持 \(supported.map(String.init).joined(separator: " / "))-bit"
+        }
+        return text
     }
 }
 
+/// The whole row opens the device list.
 private struct DeviceMenu: View {
     @ObservedObject var model: PanelModel
+    @StateObject private var hovering = Flag()
 
     var body: some View {
-        Menu {
-            Button {
-                model.actions?.selectDevice(uid: nil)
-            } label: {
-                checkLabel("跟随系统默认", checked: model.followsSystemDefault)
+        HStack(spacing: 10) {
+            Image(systemName: deviceSymbol(model.selectedDevice?.name ?? ""))
+                .font(.system(size: 16))
+                .frame(width: 24)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(model.selectedDevice?.name ?? "没有可用的输出设备")
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(model.followsSystemDefault ? "跟随系统默认输出" : "固定使用此设备")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             }
-            Divider()
-            ForEach(model.devices) { device in
-                Button {
-                    model.actions?.selectDevice(uid: device.uid)
-                } label: {
-                    checkLabel(
-                        device.isDefault ? "\(device.name)（系统默认）" : device.name,
-                        checked: !model.followsSystemDefault && model.selectedDevice?.uid == device.uid
-                    )
-                }
-            }
-        } label: {
-            HStack(spacing: 3) {
-                Text("更换")
-                Image(systemName: "chevron.up.chevron.down").font(.system(size: 8, weight: .bold))
-            }
-            .font(.system(size: 11, weight: .medium))
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(Capsule().fill(Color.primary.opacity(0.07)))
-    }
-
-    @ViewBuilder
-    private func checkLabel(_ title: String, checked: Bool) -> some View {
-        if checked {
-            Label(title, systemImage: "checkmark")
-        } else {
-            Text(title)
-        }
-    }
-}
-
-private struct RateChips: View {
-    let rates: [Double]
-    let current: Double
-    let requested: Double?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text("设备支持的采样率 · kHz")
-                .font(.system(size: 10, weight: .medium))
+            Spacer(minLength: 6)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(.secondary)
-            FlowLayout(spacing: 3) {
-                ForEach(Array(Set(rates)).sorted(), id: \.self) { rate in
-                    chip(rate)
-                }
-            }
         }
+        .padding(.horizontal, 12)
+        .frame(height: 48)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.primary.opacity(hovering.value ? 0.05 : 0))
+                .padding(3)
+        )
+        .contentShape(Rectangle())
+        .overlay(
+            NativeMenuButton(label: "更换输出设备", items: menuItems)
+        )
+        .onHover { hovering.value = $0 }
     }
 
-    private func chip(_ rate: Double) -> some View {
-        let isCurrent = abs(rate - current) < 0.5
-        let isRequested = requested.map { abs(rate - $0) < 0.5 } ?? false
-        return Text(SourceAudioFormat.rateNumber(rate))
-            .font(.system(size: 10, weight: isCurrent ? .bold : .medium, design: .rounded))
-            .monospacedDigit()
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .foregroundStyle(isCurrent ? Color.white : Color.primary.opacity(0.75))
-            .background(
-                Capsule().fill(isCurrent ? AnyShapeStyle(Palette.brandGradient) : AnyShapeStyle(Color.primary.opacity(0.06)))
-            )
-            .overlay(
-                Capsule().strokeBorder(
-                    isRequested && !isCurrent ? Palette.warning : .clear,
-                    style: StrokeStyle(lineWidth: 1, dash: [2.5, 1.5])
-                )
-            )
-            .help(isCurrent ? "当前输出采样率" : isRequested ? "源采样率（设备当前未使用）" : "")
+    private func menuItems() -> [NativeMenuButton.Item] {
+        let actions = model.actions
+        return [
+            .init(title: "跟随系统默认", isOn: model.followsSystemDefault) { actions?.selectDevice(uid: nil) },
+            .separator
+        ] + model.devices.map { device in
+            .init(
+                title: device.isDefault ? "\(device.name)（系统默认）" : device.name,
+                isOn: !model.followsSystemDefault && model.selectedDevice?.uid == device.uid
+            ) { actions?.selectDevice(uid: device.uid) }
+        }
     }
 }
 
-/// Minimal wrapping layout for chips (macOS 13+).
-struct FlowLayout: Layout {
-    var spacing: CGFloat = 4
+/// An invisible control that opens a real `NSMenu`, so any artwork can act as a pop-up button.
+struct NativeMenuButton: NSViewRepresentable {
+    struct Item {
+        var title = ""
+        var isOn = false
+        var isSeparator = false
+        var action: () -> Void = {}
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let width = proposal.width ?? .infinity
-        var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0, maxX: CGFloat = 0
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > 0, x + size.width > width {
-                x = 0
-                y += rowHeight + spacing
-                rowHeight = 0
-            }
-            x += size.width + spacing
-            maxX = max(maxX, x - spacing)
-            rowHeight = max(rowHeight, size.height)
-        }
-        return CGSize(width: maxX, height: y + rowHeight)
+        static let separator = Item(isSeparator: true)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX, y = bounds.minY, rowHeight: CGFloat = 0
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > bounds.minX, x + size.width > bounds.maxX {
-                x = bounds.minX
-                y += rowHeight + spacing
-                rowHeight = 0
-            }
-            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
-            x += size.width + spacing
-            rowHeight = max(rowHeight, size.height)
+    let label: String
+    let items: () -> [Item]
+
+    func makeNSView(context: Context) -> MenuView { MenuView() }
+
+    func updateNSView(_ view: MenuView, context: Context) {
+        view.items = items
+        view.setAccessibilityLabel(label)
+    }
+
+    final class MenuView: NSView {
+        var items: () -> [Item] = { [] }
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            setAccessibilityElement(true)
+            setAccessibilityRole(.popUpButton)
         }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func mouseDown(with event: NSEvent) { open() }
+
+        override func accessibilityPerformPress() -> Bool {
+            open()
+            return true
+        }
+
+        private func open() {
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            for item in items() {
+                if item.isSeparator {
+                    menu.addItem(.separator())
+                    continue
+                }
+                let entry = ActionItem(title: item.title, handler: item.action)
+                entry.state = item.isOn ? .on : .off
+                menu.addItem(entry)
+            }
+            menu.minimumWidth = min(bounds.width, 220)
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: self)
+        }
+    }
+
+    private final class ActionItem: NSMenuItem {
+        private let handler: () -> Void
+
+        init(title: String, handler: @escaping () -> Void) {
+            self.handler = handler
+            super.init(title: title, action: #selector(run), keyEquivalent: "")
+            target = self
+        }
+
+        @available(*, unavailable)
+        required init(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+        @objc private func run() { handler() }
     }
 }
 
 // MARK: - Preferences
 
-private struct PreferencesSection: View {
+private struct PreferencesCard: View {
     @ObservedObject var model: PanelModel
+    let hue: Spectrum
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            SectionTitle(title: "偏好设置", trailing: nil)
-            VStack(spacing: 0) {
-                PreferenceRow(symbol: "waveform", title: "输出位深") {
-                    BitDepthMenu(model: model)
-                }
-                Divider().padding(.leading, 36)
-                PreferenceRow(symbol: "menubar.rectangle", title: "菜单栏样式") {
-                    SegmentedChoice(
-                        options: MenuBarStyle.allCases,
-                        selection: model.menuBarStyle,
-                        title: \.title
-                    ) { model.actions?.setMenuBarStyle($0) }
-                }
-                Divider().padding(.leading, 36)
-                PreferenceRow(symbol: "power", title: "登录时启动") {
-                    Toggle("", isOn: Binding(
-                        get: { model.launchAtLogin },
-                        set: { model.actions?.setLaunchAtLogin($0) }
-                    ))
-                    .toggleStyle(BrandSwitchStyle())
-                    .disabled(!model.launchAtLoginAvailable)
-                }
+        VStack(spacing: 0) {
+            SettingRow(title: "菜单栏样式") {
+                SlidingChoice(options: MenuBarStyle.allCases, selection: model.menuBarStyle, minimumWidth: 44) { style in
+                    model.actions?.setMenuBarStyle(style)
+                } label: { Text($0.title) }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 2)
-            .background(SectionBackground())
+            Divider().padding(.horizontal, 12)
+            SettingRow(title: "登录时启动") {
+                Toggle("登录时启动", isOn: Binding(
+                    get: { model.launchAtLogin },
+                    set: { model.actions?.setLaunchAtLogin($0) }
+                ))
+                .toggleStyle(HueSwitchStyle(hue: hue))
+                .disabled(!model.launchAtLoginAvailable)
+            }
         }
+        .cardBackground()
     }
 }
 
-private struct BitDepthMenu: View {
-    @ObservedObject var model: PanelModel
-
-    var body: some View {
-        Menu {
-            ForEach(options, id: \.self) { option in
-                Button {
-                    model.actions?.setBitDepthMode(option)
-                } label: {
-                    checkLabel(menuTitle(for: option), checked: option == model.bitDepthMode)
-                }
-            }
-        } label: {
-            HStack(spacing: 3) {
-                Text(model.bitDepthMode.description)
-                Image(systemName: "chevron.up.chevron.down").font(.system(size: 8, weight: .bold))
-            }
-            .font(.system(size: 11, weight: .medium))
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(Capsule().fill(Color.primary.opacity(0.07)))
-        .help("跟随音乐：按源位深设置输出物理位深（源位深未知时保持不变）；固定后换歌不再改变输出位深")
-    }
-
-    private var options: [BitDepthMode] {
-        var depths = Set([16, 24, 32])
-        if let supported = model.selectedDevice?.supportedBitDepths {
-            depths.formUnion(supported.filter { BitDepthMode.fixedDepthRange.contains($0) })
-        }
-        if let fixed = model.bitDepthMode.fixedBitDepth { depths.insert(fixed) }
-        return [.follow] + depths.sorted().map { BitDepthMode.fixed($0) }
-    }
-
-    private func menuTitle(for mode: BitDepthMode) -> String {
-        switch mode {
-        case .follow:
-            return "跟随音乐"
-        case .fixed(let depth):
-            let base = "固定 \(depth)-bit"
-            if let supported = model.selectedDevice?.supportedBitDepths,
-               !supported.isEmpty,
-               !supported.contains(depth) {
-                return "\(base)（当前设备不支持）"
-            }
-            return base
-        }
-    }
-
-    @ViewBuilder
-    private func checkLabel(_ title: String, checked: Bool) -> some View {
-        if checked {
-            Label(title, systemImage: "checkmark")
-        } else {
-            Text(title)
-        }
-    }
-}
-
-private struct PreferenceRow<Accessory: View>: View {
-    let symbol: String
+private struct SettingRow<Accessory: View>: View {
     let title: String
     @ViewBuilder let accessory: Accessory
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: symbol)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(width: 26)
-            Text(title).font(.system(size: 12.5))
-            Spacer()
+            Text(title).font(.system(size: 13))
+            Spacer(minLength: 8)
             accessory
         }
-        .frame(height: 34)
+        .padding(.leading, 12)
+        .padding(.trailing, 9)
+        .frame(height: 40)
     }
 }
 
@@ -884,33 +730,31 @@ private struct FooterView: View {
             FooterButton(symbol: "arrow.clockwise", help: "立即重新检测 (⌘R)") { model.actions?.refreshNow() }
                 .keyboardShortcut("r", modifiers: .command)
             FooterButton(symbol: "slider.horizontal.3", help: "打开“音频 MIDI 设置”") { model.actions?.openAudioMIDISetup() }
-            Menu {
-                Button("显示诊断摘要") { model.actions?.showDiagnostics() }
-                Button("打开日志文件") { model.actions?.openLog() }
-                Button("复制最近日志") { model.actions?.copyDiagnostics() }
-                Divider()
-                Button("选择网易云缓存目录") { model.actions?.openNeteaseCachePicker() }
-                Button("复制网易云缓存路径") { model.actions?.copyNeteaseCachePath() }
-                Button("完全磁盘访问权限") { model.actions?.openFullDiskAccessSettings() }
-            } label: {
-                Image(systemName: "stethoscope")
-                    .font(.system(size: 12.5, weight: .medium))
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .frame(width: 30, height: 26)
-            .help("诊断")
+            FooterButton(symbol: "stethoscope", help: "诊断") {}
+                .overlay(NativeMenuButton(label: "诊断", items: diagnosticsItems))
             FooterButton(symbol: "info.circle", help: "关于 MusicRateSwitcher") { model.actions?.showAbout() }
             Spacer()
-            Text("v\(model.version)")
-                .font(.system(size: 10.5, weight: .medium, design: .rounded))
+            Text(model.version)
+                .font(.system(size: 11))
+                .monospacedDigit()
                 .foregroundStyle(.tertiary)
                 .padding(.trailing, 4)
             FooterButton(symbol: "power", help: "退出 MusicRateSwitcher (⌘Q)") { model.actions?.quit() }
                 .keyboardShortcut("q", modifiers: .command)
         }
-        .padding(.top, 2)
+    }
+
+    private func diagnosticsItems() -> [NativeMenuButton.Item] {
+        let actions = model.actions
+        return [
+            .init(title: "显示诊断摘要") { actions?.showDiagnostics() },
+            .init(title: "打开日志文件") { actions?.openLog() },
+            .init(title: "复制最近日志") { actions?.copyDiagnostics() },
+            .separator,
+            .init(title: "选择网易云缓存目录") { actions?.openNeteaseCachePicker() },
+            .init(title: "复制网易云缓存路径") { actions?.copyNeteaseCachePath() },
+            .init(title: "完全磁盘访问权限") { actions?.openFullDiskAccessSettings() }
+        ]
     }
 }
 
@@ -923,106 +767,102 @@ private struct FooterButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 12.5, weight: .medium))
-                .frame(width: 30, height: 26)
+                .font(.system(size: 13))
+                .foregroundStyle(hovering.value ? .primary : .secondary)
+                .frame(width: 32, height: 28)
                 .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Color.primary.opacity(hovering.value ? 0.08 : 0))
                 )
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
         .onHover { hovering.value = $0 }
         .help(help)
+        .accessibilityLabel(help)
     }
 }
 
-// MARK: - Shared pieces
+// MARK: - Shared controls
 
-/// Capsule switch in the brand gradient; looks the same whether or not the
-/// popover is key, unlike the system switch which greys out.
-struct BrandSwitchStyle: ToggleStyle {
-    var large = false
+/// Switch in the current rate's hue. Drawn rather than native because the system switch greys out in
+/// a panel that belongs to an inactive app.
+struct HueSwitchStyle: ToggleStyle {
+    let hue: Spectrum
+    var compact = false
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
-        let width: CGFloat = large ? 38 : 30
-        let height: CGFloat = large ? 22 : 17
-        return ZStack(alignment: configuration.isOn ? .trailing : .leading) {
+        let height: CGFloat = compact ? 16 : 20
+        return Button {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) { configuration.isOn.toggle() }
+        } label: {
             Capsule()
-                .fill(configuration.isOn ? AnyShapeStyle(Palette.brandGradient) : AnyShapeStyle(Color.primary.opacity(0.16)))
-            Circle()
-                .fill(Color.white)
-                .shadow(color: .black.opacity(0.25), radius: 1, y: 0.5)
-                .padding(2)
+                .fill(configuration.isOn ? AnyShapeStyle(hue.color) : AnyShapeStyle(Color.primary.opacity(0.18)))
+                .overlay(Capsule().fill(Color.black.opacity(configuration.isOn ? 0.12 : 0)))
+                .overlay(alignment: configuration.isOn ? .trailing : .leading) {
+                    Capsule()
+                        .fill(.white)
+                        .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
+                        .frame(width: height * 1.1)
+                        .padding(2)
+                }
+                .frame(width: height * 1.9, height: height)
+                .contentShape(Capsule())
         }
-        .frame(width: width, height: height)
+        .buttonStyle(.plain)
         .opacity(isEnabled ? 1 : 0.45)
-        .contentShape(Capsule())
-        .onTapGesture {
-            withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) { configuration.isOn.toggle() }
-        }
-        .accessibilityElement()
-        .accessibilityAddTraits(.isButton)
-        .accessibilityValue(configuration.isOn ? "开" : "关")
+        .accessibilityRepresentation { Toggle(isOn: configuration.$isOn) { configuration.label } }
     }
 }
 
-struct SegmentedChoice<Option: Hashable>: View {
+/// Segmented control whose selection slides between equally wide options.
+struct SlidingChoice<Option: Hashable, Label: View>: View {
     let options: [Option]
     let selection: Option
-    let title: KeyPath<Option, String>
+    let minimumWidth: CGFloat
     let onSelect: (Option) -> Void
+    @ViewBuilder let label: (Option) -> Label
 
     var body: some View {
-        HStack(spacing: 2) {
+        let index = CGFloat(options.firstIndex(of: selection) ?? 0)
+        HStack(spacing: 0) {
             ForEach(options, id: \.self) { option in
-                let selected = option == selection
-                Text(option[keyPath: title])
-                    .font(.system(size: 11, weight: selected ? .semibold : .regular))
-                    .foregroundStyle(selected ? Color.white : Color.secondary)
-                    .frame(width: 44, height: 20)
-                    .background(
-                        Capsule().fill(selected ? AnyShapeStyle(Palette.brandGradient) : AnyShapeStyle(Color.clear))
-                    )
-                    .contentShape(Capsule())
-                    .onTapGesture { onSelect(option) }
+                let isSelected = option == selection
+                Button { onSelect(option) } label: {
+                    label(option)
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                        .monospacedDigit()
+                        .foregroundStyle(isSelected ? .primary : .secondary)
+                        .frame(width: minimumWidth, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
+        }
+        .background(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color(nsColor: .thumb))
+                .shadow(color: .black.opacity(0.16), radius: 2, y: 0.5)
+                .frame(width: minimumWidth)
+                .offset(x: index * minimumWidth)
         }
         .padding(2)
-        .background(Capsule().fill(Color.primary.opacity(0.07)))
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.07)))
+        .animation(.spring(response: 0.3, dampingFraction: 0.82), value: selection)
     }
 }
 
-private struct SectionTitle: View {
-    let title: String
-    let trailing: String?
-
-    var body: some View {
-        HStack {
-            Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.secondary)
-            Spacer()
-            if let trailing {
-                Text(trailing)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.tertiary)
-            }
-        }
-        .padding(.horizontal, 4)
+private extension NSColor {
+    static let thumb = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? NSColor(white: 1, alpha: 0.2) : .white
     }
 }
 
-private struct SectionBackground: View {
-    var body: some View {
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .fill(Color.primary.opacity(0.045))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
-            )
+private extension View {
+    func cardBackground() -> some View {
+        background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.primary.opacity(0.05)))
     }
 }
 
@@ -1031,6 +871,7 @@ func deviceSymbol(_ deviceName: String) -> String {
     if name.contains("airpods") { return "airpodspro" }
     if name.contains("耳机") || name.contains("headphone") || name.contains("headset") { return "headphones" }
     if name.contains("hdmi") || name.contains("display") || name.contains("显示器") { return "tv" }
+    if name.contains("macbook") { return "laptopcomputer" }
     if name.contains("dac") || name.contains("usb") || name.contains("interface") { return "hifispeaker.fill" }
-    return "speaker.wave.2.fill"
+    return "hifispeaker"
 }

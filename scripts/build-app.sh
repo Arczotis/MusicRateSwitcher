@@ -26,6 +26,10 @@ cp "$binary_dir/MusicRateSwitcher" "$contents_dir/MacOS/MusicRateSwitcher"
 cp "$project_dir/Resources/Info.plist" "$contents_dir/Info.plist"
 cp "$project_dir/Resources/AppIcon.icns" "$contents_dir/Resources/AppIcon.icns"
 chmod +x "$contents_dir/MacOS/MusicRateSwitcher"
+# Local symbols are only useful for debugging and make up a good part of the binary.
+if [[ "$configuration" == release ]]; then
+    strip -x "$contents_dir/MacOS/MusicRateSwitcher"
+fi
 
 # Prefer the stable self-signed identity (see create-signing-cert.sh) so macOS
 # privacy grants survive updates; fall back to ad-hoc for local builds.

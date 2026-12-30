@@ -73,8 +73,20 @@ public enum AppleMusicLogParser {
         )
     }
 
+    private static let lock = NSLock()
+    private static var compiled: [String: NSRegularExpression] = [:]
+
+    private static func expression(_ pattern: String) -> NSRegularExpression? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = compiled[pattern] { return cached }
+        let regex = try? NSRegularExpression(pattern: pattern)
+        compiled[pattern] = regex
+        return regex
+    }
+
     private static func capture(_ pattern: String, in text: String, group: Int = 1) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        guard let regex = expression(pattern) else { return nil }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         guard let match = regex.firstMatch(in: text, range: range),
               group < match.numberOfRanges,
